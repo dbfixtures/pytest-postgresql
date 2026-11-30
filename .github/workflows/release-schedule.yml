@@ -12,7 +12,7 @@ jobs:
   schedule:
     permissions:
       contents: read
-    uses: fizyk/actions-reuse/.github/workflows/shared-release-schedule.yml@87d3ad31f48a10d47052242b0217dd49ddbfbc16 # v5.12.1
+    uses: fizyk/actions-reuse/.github/workflows/shared-release-schedule.yml@8b28f939a09d71a0ef6d622322a963ba0c13c71d # v5.12.2
     with:
       dependency-manager: 'uv'
       newsfragments-required: true
