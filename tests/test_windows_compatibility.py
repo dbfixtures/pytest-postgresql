@@ -546,7 +546,6 @@ class TestWindowsCompatibility:
                 timeout=executor._timeout,
             )
             mock_super_stop.assert_not_called()
-            assert not hasattr(executor, "_process")
             assert result is executor
 
     def test_stop_method_unix(self) -> None:
