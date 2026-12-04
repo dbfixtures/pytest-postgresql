@@ -3,6 +3,32 @@ CHANGELOG
 
 .. towncrier release notes start
 
+pytest-postgresql 11.0.0 (2026-12-04)
+=====================================
+
+Breaking changes
+----------------
+
+- ``PostgreSQLExecutor.stop()`` arguments are renamed from ``sig`` and ``exp_sig`` to ``stop_signal`` and ``expected_returncode``, matching mirakuru. Callers passing them by keyword need the new names. (`#1467 <https://github.com/dbfixtures/pytest-postgresql/issues/1467>`__)
+
+
+Features
+--------
+
+- Add ``create_strategy`` to the process and noproc factories, with matching CLI
+  and ini options, to select PostgreSQL's default, ``wal_log``, ``file_copy``, or
+  the operating-system ``clone`` method when client fixtures copy the template
+  database. The default remains unchanged; cloning does not guarantee reflinks. (`#1260 <https://github.com/dbfixtures/pytest-postgresql/issues/1260>`__)
+
+
+Miscellaneous
+-------------
+
+- Run the ty type checker alongside mypy in pre-commit (`#1467 <https://github.com/dbfixtures/pytest-postgresql/issues/1467>`__)
+- Set dependabot's versioning-strategy explicitly to increase-if-necessary. (`#1481 <https://github.com/dbfixtures/pytest-postgresql/issues/1481>`__)
+- Move the unsupported-version and version-check exception messages into classmethods on the exception classes. (`#1494 <https://github.com/dbfixtures/pytest-postgresql/issues/1494>`__)
+
+
 pytest-postgresql 10.0.0 (2026-11-04)
 =====================================
 
