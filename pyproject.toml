@@ -87,6 +87,11 @@ select = [
     "PYI", # flake8-pyi
     "UP",  # pyupgrade
 ]
+extend-select = [
+    "G",   # flake8-logging-format
+    "LOG", # flake8-logging
+    "T20", # flake8-print
+]
 
 [tool.pyproject-fmt]
 column_width = 120

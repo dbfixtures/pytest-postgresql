@@ -1,0 +1,1 @@
+Enable Ruff checks for logging practices and accidental print calls.
