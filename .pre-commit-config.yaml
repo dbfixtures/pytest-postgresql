@@ -38,7 +38,7 @@ repos:
         args: [--no-progress, --fix]
 
   - repo: https://github.com/tox-dev/pyproject-fmt
-    rev: 57a6a0179af6096bc1f791cf92d4b0c3aaa84c41  # frozen: v2.31.3
+    rev: 6047d757bd7d8cf96bb6abdad75b15edd93f489b  # frozen: v2.31.4
     hooks:
       - id: pyproject-fmt
 
@@ -54,12 +54,12 @@ repos:
     -   id: check-python-version-consistency
 
   - repo: https://github.com/kjanat/actionlint
-    rev: 220b76cfa568e00ed8b3c476898f849a722b88e2  # frozen: v1.17.1
+    rev: 1a9278318c43b72cdf644214128fb0786d210147  # frozen: v1.17
     hooks:
       - id: actionlint
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: 2ec9a1f692030a9bb79cb0c26b567929ff68c7ec  # frozen: v0.0.115
+    rev: 22c2950f1fa39cfbf1d44b790dbf624c9ca032c8  # frozen: v1.3.0
     hooks:
       - id: ty
 
