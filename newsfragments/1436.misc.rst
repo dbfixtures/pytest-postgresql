@@ -1,0 +1,1 @@
+Disable automatic fixes on pull requests and schedule quarterly hook updates in pre-commit.ci.
