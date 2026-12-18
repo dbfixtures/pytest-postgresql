@@ -231,7 +231,16 @@ def postgresql_proc(
                 janitor.load(load_element)
 
             yield postgresql_executor
-            janitor.drop()
+            # The postmaster can already be gone by session teardown (it exited
+            # or was killed). drop() retries connection failures for the full
+            # connection timeout, which fails the last test in the session.
+            if postgresql_executor.running():
+                janitor.drop()
+            else:
+                logger.warning(
+                    "Skipping template database drop because PostgreSQL is not running (datadir %s)",
+                    postgresql_executor.datadir,
+                )
         finally:
             _cleanup_executor_resources()
 

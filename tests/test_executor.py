@@ -699,6 +699,63 @@ def test_postgresql_proc_cleanup_stops_executor_when_drop_fails(
         assert not port_file.exists()
 
 
+def test_postgresql_proc_skips_drop_when_server_already_stopped(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path: Path,
+) -> None:
+    """Teardown does not call drop() or fail when the postmaster has already exited."""
+    fixture_func = postgresql_proc(port=None)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+
+    with _isolated_port_basetemp(tmp_path_factory, request, tmp_path) as port_path:
+        pg_port = get_port(None)
+        assert pg_port is not None
+
+        executor_mock = MagicMock()
+        executor_mock.start = MagicMock(return_value=executor_mock)
+        executor_mock.stop = MagicMock(return_value=executor_mock)
+        executor_mock.clean_directory = MagicMock()
+        executor_mock.running.return_value = False
+        executor_mock.logfile = str(tmp_path / "postgresql.log")
+        executor_mock.datadir = str(tmp_path / "data")
+        executor_mock.user = "postgres"
+        executor_mock.host = "127.0.0.1"
+        executor_mock.port = pg_port
+        executor_mock.template_dbname = "template_tests"
+        executor_mock.maintenance_dbname = "postgres"
+        executor_mock.version = 14
+        executor_mock.password = None
+        executor_mock.wait_for_postgres = MagicMock()
+
+        janitor_mock = MagicMock()
+        janitor_mock.init = MagicMock()
+        janitor_mock.drop = MagicMock(side_effect=RuntimeError("drop should not run"))
+
+        with (
+            patch("pytest_postgresql.factories.process._pg_exe", return_value="/usr/bin/pg_ctl"),
+            patch("pytest_postgresql.factories.process._pg_port", return_value=pg_port),
+            patch("pytest_postgresql.factories.process.PostgreSQLExecutor", return_value=executor_mock),
+            patch("pytest_postgresql.factories.process.DatabaseJanitor", return_value=janitor_mock),
+            patch("pytest_postgresql.factories.process.get_config") as get_config_mock,
+        ):
+            config_mock = MagicMock()
+            config_mock.dbname = "tests"
+            config_mock.load = []
+            config_mock.drop_test_database = False
+            config_mock.port_search_count = 5
+            get_config_mock.return_value = config_mock
+
+            generator = raw_func(request, tmp_path_factory)
+            next(generator)
+            next(generator, None)
+
+        janitor_mock.drop.assert_not_called()
+        executor_mock.stop.assert_called_once()
+        port_file = port_path / f"postgresql-{pg_port}.port"
+        assert not port_file.exists()
+
+
 def test_postgresql_proc_port_lock_safe_on_pg_port_failure(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,
