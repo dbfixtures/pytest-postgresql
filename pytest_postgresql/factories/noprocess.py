@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from pytest_postgresql._psycopg import require_psycopg
 from pytest_postgresql.config import get_config, validate_create_strategy
 from pytest_postgresql.executors import NoopExecutor
 from pytest_postgresql.janitor import DatabaseJanitor
@@ -81,6 +82,7 @@ def postgresql_noproc(
         :param request: fixture request object
         :returns: tcp executor-like object
         """
+        require_psycopg()
         config = get_config(request)
 
         if depends_on:

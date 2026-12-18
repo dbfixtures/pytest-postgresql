@@ -29,6 +29,7 @@ import port_for
 import pytest
 from port_for import PortForException, get_port
 
+from pytest_postgresql._psycopg import require_psycopg
 from pytest_postgresql.config import PostgreSQLConfig, get_config, validate_create_strategy
 from pytest_postgresql.executors import PostgreSQLExecutor
 from pytest_postgresql.factories._pg import _pg_exe
@@ -121,6 +122,7 @@ def postgresql_proc(
         :param tmp_path_factory: temporary path object (fixture)
         :returns: tcp executor
         """
+        require_psycopg()
         config = get_config(request)
         pg_dbname = dbname or config.dbname
         pg_load = load or config.load

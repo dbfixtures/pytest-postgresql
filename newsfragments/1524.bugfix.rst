@@ -1,0 +1,1 @@
+Defer importing ``psycopg`` until a PostgreSQL fixture is used, so a missing ``libpq`` no longer aborts pytest while the plugin is loading. Fixtures that need ``psycopg`` skip with a warning when that import fails.
