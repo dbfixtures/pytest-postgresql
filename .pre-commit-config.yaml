@@ -61,7 +61,7 @@ repos:
       - id: actionlint
 
   - repo: https://github.com/astral-sh/ty-pre-commit
-    rev: 22c2950f1fa39cfbf1d44b790dbf624c9ca032c8  # frozen: v1.3.0
+    rev: ea59141dc67af79cd17c920e5f145b706af5442e  # frozen: v1.4.0
     hooks:
       - id: ty
 
