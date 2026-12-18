@@ -65,10 +65,40 @@ def _psycopg_imports() -> bool:
     return True
 
 
+def _skip_unless_psycopg_imports() -> None:
+    if _psycopg_imports():
+        return
+    pytest.skip("psycopg cannot be imported in this environment")
+
+
+def test_psycopg_import_probe_reports_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The import probe reports failure without touching the real import system."""
+
+    class _BrokenImporter:
+        @staticmethod
+        def import_module(name: str, package: str | None = None) -> object:
+            raise ImportError(_LIBPQ_ERROR)
+
+    monkeypatch.setattr("tests.test_psycopg_import.importlib", _BrokenImporter())
+    assert _psycopg_imports() is False
+
+
+def test_pythonpath_preserves_existing_entries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An existing PYTHONPATH stays after the fake package and the repository."""
+    monkeypatch.setenv("PYTHONPATH", "already-set")
+    assert _pythonpath(tmp_path) == os.pathsep.join([str(tmp_path), str(_REPO_ROOT), "already-set"])
+
+
+def test_skip_unless_psycopg_imports_skips_when_probe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Success-path tests skip when this interpreter cannot import psycopg."""
+    monkeypatch.setattr("tests.test_psycopg_import._psycopg_imports", lambda: False)
+    with pytest.raises(pytest.skip.Exception, match="psycopg cannot be imported"):
+        _skip_unless_psycopg_imports()
+
+
 def test_require_psycopg_returns_when_psycopg_imports() -> None:
     """A working psycopg install does not skip the caller."""
-    if not _psycopg_imports():
-        pytest.skip("psycopg cannot be imported in this environment")
+    _skip_unless_psycopg_imports()
     require_psycopg()
 
 
@@ -86,10 +116,24 @@ def test_require_psycopg_skips_with_one_warning(monkeypatch: pytest.MonkeyPatch)
     assert caught == []
 
 
+def test_require_psycopg_skips_when_pytestwarning_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error warning filter must not turn the missing-libpq skip into an exception."""
+    _block_psycopg_import(monkeypatch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pytest.PytestWarning)
+        with pytest.raises(pytest.skip.Exception, match="libpq library not found"):
+            require_psycopg()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(pytest.skip.Exception, match="PostgreSQL fixture still run"):
+            require_psycopg()
+    assert caught == []
+
+
 def test_lazy_psycopg_attributes_match_the_real_module() -> None:
     """Patch targets such as ``janitor.psycopg`` resolve to the real module on use."""
-    if not _psycopg_imports():
-        pytest.skip("psycopg cannot be imported in this environment")
+    _skip_unless_psycopg_imports()
     import psycopg
 
     assert getattr(client_module, "psycopg") is psycopg
@@ -194,3 +238,35 @@ def test_postgresql_fixtures_skip_with_warning_when_psycopg_cannot_be_imported(
     assert "pytest-postgresql skipped because psycopg could not be imported" in output
     assert "PytestWarning" in output
     assert marker.exists()
+
+
+def test_postgresql_fixture_skips_when_pytestwarning_is_an_error(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fixture setup still skips when the missing-libpq PytestWarning is an error."""
+    marker = pytester.path / "psycopg-imported.txt"
+    _write_fake_psycopg(pytester.path, marker)
+    monkeypatch.setenv("PYTHONPATH", _pythonpath(pytester.path))
+    pytester.makepyfile(
+        """
+        def test_unrelated():
+            assert True
+
+        def test_client(postgresql):
+            raise AssertionError("postgresql should have been skipped")
+        """
+    )
+    result = pytester.runpytest_subprocess(
+        "-ra",
+        "-W",
+        "error:pytest-postgresql skipped because psycopg could not be imported:pytest.PytestWarning",
+        timeout=60,
+    )
+    output = _output(result)
+    assert result.ret == 0, output
+    result.assert_outcomes(passed=1, skipped=1)
+    assert "libpq library not found" in output
+    assert "SKIPPED" in output
+    assert "ERROR" not in output
+    assert "Error while loading plugin" not in output

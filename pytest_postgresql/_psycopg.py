@@ -40,9 +40,14 @@ def require_psycopg() -> None:
     except ImportError as exc:
         reason = _missing_psycopg_reason(exc)
         if not _missing_psycopg_warned:
-            logger.warning("%s", reason)
-            warnings.warn(reason, pytest.PytestWarning, stacklevel=2)
+            # Mark the warning as issued before emitting it. An error filter
+            # raises PytestWarning from warnings.warn and must not block the skip.
             _missing_psycopg_warned = True
+            logger.warning("%s", reason)
+            try:
+                warnings.warn(reason, pytest.PytestWarning, stacklevel=2)
+            except pytest.PytestWarning:
+                logger.debug("missing psycopg PytestWarning was treated as an error; skipping the test")
         pytest.skip(reason)
 
     if not _psycopg_ready:
