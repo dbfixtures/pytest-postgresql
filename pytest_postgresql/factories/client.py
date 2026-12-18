@@ -102,7 +102,7 @@ def postgresql(
         :returns: postgresql client
         """
         require_psycopg()
-        import psycopg  # isort: skip
+        import psycopg
 
         proc_fixture: PostgreSQLExecutor | NoopExecutor = request.getfixturevalue(process_fixture_name)
         config = get_config(request)
@@ -173,7 +173,7 @@ def postgresql_async(
         :returns: postgresql async client
         """
         require_psycopg()
-        from psycopg import AsyncConnection  # isort: skip
+        from psycopg import AsyncConnection
 
         proc_fixture: PostgreSQLExecutor | NoopExecutor = request.getfixturevalue(process_fixture_name)
         config = get_config(request)

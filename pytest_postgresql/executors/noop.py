@@ -78,7 +78,7 @@ class NoopExecutor:
         if not self._version:
             # could be called before self.dbname will be created,
             # so connect to the maintenance database instead.
-            import psycopg  # isort: skip
+            import psycopg
 
             with psycopg.connect(
                 dbname=self.maintenance_dbname,

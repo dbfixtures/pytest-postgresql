@@ -21,7 +21,7 @@ except ImportError:
 
 def sql(sql_filename: Path, **kwargs: Any) -> None:
     """Database loader for sql files."""
-    import psycopg  # isort: skip
+    import psycopg
 
     with psycopg.connect(**kwargs) as db_connection:
         with open(sql_filename) as _fd:
@@ -41,7 +41,7 @@ async def sql_async(sql_filename: Path, **kwargs: Any) -> None:
             "aiofiles is required for async SQL loading. Install it with: pip install pytest-postgresql[async]"
         )
 
-    import psycopg  # isort: skip
+    import psycopg
 
     async with await psycopg.AsyncConnection.connect(**kwargs) as db_connection:
         async with db_connection.cursor() as cur:

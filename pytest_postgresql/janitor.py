@@ -128,7 +128,7 @@ class BaseDatabaseJanitor:
 
     def _build_create_database_sql(self) -> sql.Composed:
         """Build the CREATE DATABASE statement for janitor init."""
-        import psycopg.sql as sql  # isort: skip
+        import psycopg.sql as sql
 
         query = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(self.dbname))
         if self.template_dbname:
@@ -141,7 +141,7 @@ class BaseDatabaseJanitor:
 
     def _build_file_copy_method_sql(self) -> sql.Composed | None:
         """Build a session setting for the explicit file-copy methods."""
-        import psycopg.sql as sql  # isort: skip
+        import psycopg.sql as sql
 
         if self.template_dbname and not self.is_template() and self.copy_method is not None:
             return sql.SQL("SET file_copy_method = {}").format(sql.Literal(self.copy_method))
@@ -171,7 +171,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
     def drop(self) -> None:
         """Drop database in postgresql."""
-        import psycopg.sql as sql  # isort: skip
+        import psycopg.sql as sql
 
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
@@ -186,7 +186,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
     @staticmethod
     def _dont_datallowconn(cur: Cursor, dbname: str) -> None:
-        import psycopg.sql as sql  # isort: skip
+        import psycopg.sql as sql
 
         cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
@@ -226,7 +226,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
-        import psycopg  # isort: skip
+        import psycopg
 
         def connect() -> Connection:
             return psycopg.connect(
@@ -287,7 +287,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
     async def drop(self) -> None:
         """Drop database in postgresql."""
-        import psycopg.sql as sql  # isort: skip
+        import psycopg.sql as sql
 
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
@@ -304,7 +304,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
     @staticmethod
     async def _dont_datallowconn(cur: AsyncCursor, dbname: str) -> None:
-        import psycopg.sql as sql  # isort: skip
+        import psycopg.sql as sql
 
         await cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
@@ -353,7 +353,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
-        import psycopg  # isort: skip
+        import psycopg
 
         async def connect() -> psycopg.AsyncConnection:
             return await psycopg.AsyncConnection.connect(
