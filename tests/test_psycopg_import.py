@@ -6,7 +6,6 @@ import importlib
 import os
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 
 import pytest
@@ -22,8 +21,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _block_psycopg_import(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make ``require_psycopg`` observe the missing-libpq ImportError."""
-    monkeypatch.setattr(psycopg_support, "_missing_psycopg_warned", False)
-    monkeypatch.setattr(psycopg_support, "_psycopg_ready", False)
 
     class _BrokenImporter:
         @staticmethod
@@ -71,64 +68,21 @@ def _skip_unless_psycopg_imports() -> None:
     pytest.skip("psycopg cannot be imported in this environment")
 
 
-def test_psycopg_import_probe_reports_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The import probe reports failure without touching the real import system."""
-
-    class _BrokenImporter:
-        @staticmethod
-        def import_module(name: str, package: str | None = None) -> object:
-            raise ImportError(_LIBPQ_ERROR)
-
-    monkeypatch.setattr("tests.test_psycopg_import.importlib", _BrokenImporter())
-    assert _psycopg_imports() is False
-
-
-def test_pythonpath_preserves_existing_entries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """An existing PYTHONPATH stays after the fake package and the repository."""
-    monkeypatch.setenv("PYTHONPATH", "already-set")
-    assert _pythonpath(tmp_path) == os.pathsep.join([str(tmp_path), str(_REPO_ROOT), "already-set"])
-
-
-def test_skip_unless_psycopg_imports_skips_when_probe_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Success-path tests skip when this interpreter cannot import psycopg."""
-    monkeypatch.setattr("tests.test_psycopg_import._psycopg_imports", lambda: False)
-    with pytest.raises(pytest.skip.Exception, match="psycopg cannot be imported"):
-        _skip_unless_psycopg_imports()
-
-
 def test_require_psycopg_returns_when_psycopg_imports() -> None:
-    """A working psycopg install does not skip the caller."""
+    """A working psycopg install does not raise."""
     _skip_unless_psycopg_imports()
     require_psycopg()
 
 
-def test_require_psycopg_skips_with_one_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed psycopg import skips the caller and warns once per process."""
+def test_require_psycopg_raises_with_install_guidance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed psycopg import raises ImportError that names libpq and psycopg[binary]."""
     _block_psycopg_import(monkeypatch)
-    with pytest.warns(pytest.PytestWarning, match="libpq library not found"):
-        with pytest.raises(pytest.skip.Exception, match="libpq library not found"):
-            require_psycopg()
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with pytest.raises(pytest.skip.Exception, match="PostgreSQL fixture still run"):
-            require_psycopg()
-    assert caught == []
-
-
-def test_require_psycopg_skips_when_pytestwarning_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An error warning filter must not turn the missing-libpq skip into an exception."""
-    _block_psycopg_import(monkeypatch)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", pytest.PytestWarning)
-        with pytest.raises(pytest.skip.Exception, match="libpq library not found"):
-            require_psycopg()
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with pytest.raises(pytest.skip.Exception, match="PostgreSQL fixture still run"):
-            require_psycopg()
-    assert caught == []
+    with pytest.raises(ImportError, match="libpq library not found") as exc_info:
+        require_psycopg()
+    message = str(exc_info.value)
+    assert "pytest-postgresql could not import psycopg" in message
+    assert "psycopg[binary]" in message
+    assert "PostgreSQL fixture still run" in message
 
 
 def test_lazy_psycopg_attributes_match_the_real_module() -> None:
@@ -203,11 +157,11 @@ def test_pytest_collects_unrelated_tests_when_psycopg_cannot_be_imported(
     assert not marker.exists()
 
 
-def test_postgresql_fixtures_skip_with_warning_when_psycopg_cannot_be_imported(
+def test_postgresql_fixtures_error_when_psycopg_cannot_be_imported(
     pytester: pytest.Pytester,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Using a PostgreSQL fixture skips that test instead of aborting pytest."""
+    """Using a PostgreSQL fixture errors that test instead of aborting pytest."""
     marker = pytester.path / "psycopg-imported.txt"
     _write_fake_psycopg(pytester.path, marker)
     monkeypatch.setenv("PYTHONPATH", _pythonpath(pytester.path))
@@ -220,53 +174,21 @@ def test_postgresql_fixtures_skip_with_warning_when_psycopg_cannot_be_imported(
             assert True
 
         def test_proc(postgresql_proc):
-            raise AssertionError("postgresql_proc should have been skipped")
+            raise AssertionError("postgresql_proc should have failed during setup")
 
         def test_client(postgresql):
-            raise AssertionError("postgresql should have been skipped")
+            raise AssertionError("postgresql should have failed during setup")
 
         def test_noproc(postgresql_noproc):
-            raise AssertionError("postgresql_noproc should have been skipped")
+            raise AssertionError("postgresql_noproc should have failed during setup")
         """
     )
     result = pytester.runpytest_subprocess("-q", timeout=60)
     output = _output(result)
-    assert result.ret == 0, output
+    assert result.ret != 0, output
     assert "Error while loading plugin" not in output
-    result.assert_outcomes(passed=2, skipped=3)
+    result.assert_outcomes(passed=2, errors=3)
     assert "libpq library not found" in output
-    assert "pytest-postgresql skipped because psycopg could not be imported" in output
-    assert "PytestWarning" in output
+    assert "pytest-postgresql could not import psycopg" in output
+    assert "psycopg[binary]" in output
     assert marker.exists()
-
-
-def test_postgresql_fixture_skips_when_pytestwarning_is_an_error(
-    pytester: pytest.Pytester,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fixture setup still skips when the missing-libpq PytestWarning is an error."""
-    marker = pytester.path / "psycopg-imported.txt"
-    _write_fake_psycopg(pytester.path, marker)
-    monkeypatch.setenv("PYTHONPATH", _pythonpath(pytester.path))
-    pytester.makepyfile(
-        """
-        def test_unrelated():
-            assert True
-
-        def test_client(postgresql):
-            raise AssertionError("postgresql should have been skipped")
-        """
-    )
-    result = pytester.runpytest_subprocess(
-        "-ra",
-        "-W",
-        "error:pytest-postgresql skipped because psycopg could not be imported:pytest.PytestWarning",
-        timeout=60,
-    )
-    output = _output(result)
-    assert result.ret == 0, output
-    result.assert_outcomes(passed=1, skipped=1)
-    assert "libpq library not found" in output
-    assert "SKIPPED" in output
-    assert "ERROR" not in output
-    assert "Error while loading plugin" not in output

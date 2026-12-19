@@ -40,9 +40,9 @@ Quick Start
 
    ``psycopg`` is imported only when a PostgreSQL fixture runs. If it cannot be
    imported because ``libpq`` is missing, pytest still starts: tests that do not
-   use those fixtures run, and a test that requests one is skipped with a warning.
-   Install ``libpq``, or the self-contained extra ``psycopg[binary]``, before using
-   the fixtures.
+   use those fixtures run, and a test that requests one errors during fixture
+   setup. Install ``libpq``, or the self-contained extra ``psycopg[binary]``,
+   before using the fixtures.
 
    For async tests with ``psycopg.AsyncConnection``, install the optional async extra:
 

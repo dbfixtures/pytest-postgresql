@@ -54,17 +54,6 @@ except ImportError:
 pytest_asyncio = _pytest_asyncio
 
 
-def _as_async_client_fixture(
-    func: Callable[..., Any],
-) -> Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]:
-    """Return a fixture callable without naming psycopg in an evaluated expression.
-
-    ``postgresql_async()`` runs while the plugin is imported. ``cast`` to a type
-    that mentions ``AsyncConnection`` would import psycopg at that moment.
-    """
-    return cast(object, func)  # type: ignore[return-value]  # ty: ignore[invalid-explicit-return]
-
-
 def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]:
     """Return a sync fixture stub that raises when pytest-asyncio is missing or too old."""
 
@@ -77,7 +66,10 @@ def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], As
         )
 
     mark_postgresql_async_fixture(postgresql_async_stub)
-    return _as_async_client_fixture(postgresql_async_stub)
+    return cast(
+        "Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]",
+        postgresql_async_stub,
+    )
 
 
 def postgresql(
@@ -216,7 +208,10 @@ def postgresql_async(
                 await db_connection.close()
 
     mark_postgresql_async_fixture(postgresql_async_factory)
-    return _as_async_client_fixture(postgresql_async_factory)
+    return cast(
+        "Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]",
+        postgresql_async_factory,
+    )
 
 
 def __getattr__(name: str) -> Any:
