@@ -313,6 +313,32 @@ def test_janitor_partial_sql_load_passes_hostaddr(connect_mock: MagicMock, tmp_p
     )
 
 
+@patch("psycopg.connect")
+def test_janitor_partial_sql_load_keeps_bound_hostaddr(connect_mock: MagicMock, tmp_path: Path) -> None:
+    """A partial that already binds hostaddr keeps that address during SQL load."""
+    sql_file = tmp_path / "seed.sql"
+    sql_file.write_text("SELECT 1;", encoding="utf-8")
+    conn_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = conn_mock
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(sql, sql_file, hostaddr="10.0.0.9"))
+    connect_mock.assert_called_once_with(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        password=None,
+        autocommit=False,
+        hostaddr="10.0.0.9",
+    )
+
+
 def test_janitor_load_accepts_unhashable_callable() -> None:
     """Custom callable loaders do not need to be hashable when hostaddr is set."""
 

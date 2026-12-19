@@ -174,7 +174,12 @@ class BaseDatabaseJanitor:
         """Return loader arguments, adding hostaddr only for the built-in SQL loaders."""
         loader_kwargs = self._loader_kwargs(load)
         loader_func = getattr(loader, "func", loader)
-        if self.hostaddr is not None and (loader_func is sql_loader or loader_func is sql_async):
+        bound_keywords = getattr(loader, "keywords", None) or {}
+        if (
+            self.hostaddr is not None
+            and "hostaddr" not in bound_keywords
+            and (loader_func is sql_loader or loader_func is sql_async)
+        ):
             loader_kwargs["hostaddr"] = self.hostaddr
         return loader_kwargs
 

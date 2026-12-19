@@ -7,10 +7,8 @@ import os
 import subprocess
 import sys
 import typing
-from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 
-import psycopg
 import pytest
 
 import pytest_postgresql._psycopg as psycopg_support
@@ -112,31 +110,33 @@ def test_require_psycopg_raises_with_install_guidance(monkeypatch: pytest.Monkey
 def test_lazy_psycopg_attributes_match_the_real_module() -> None:
     """Patch targets such as ``janitor.psycopg`` resolve to the real module on use."""
     _skip_unless_psycopg_imports()
+    driver = importlib.import_module("psycopg")
 
-    factory_return = Callable[[pytest.FixtureRequest], Iterator[psycopg.Connection]]
-    assert typing.get_type_hints(postgresql)["return"] == factory_return
+    factory_hints = typing.get_type_hints(postgresql)
+    assert factory_hints["return"].__args__[1].__args__[0] is driver.Connection
     inner = postgresql("postgresql_proc")
-    assert typing.get_type_hints(inner)["return"] == Iterator[psycopg.Connection]
-    assert typing.get_type_hints(DatabaseJanitor.cursor)["return"] == Generator[psycopg.Cursor, None, None]
-    assert getattr(client_module, "psycopg") is psycopg
-    assert getattr(client_module, "Connection") is psycopg.Connection
+    assert typing.get_type_hints(inner)["return"].__args__[0] is driver.Connection
+    assert typing.get_type_hints(DatabaseJanitor.cursor)["return"].__args__[0] is driver.Cursor
+    assert getattr(client_module, "psycopg") is driver
+    assert getattr(client_module, "Connection") is driver.Connection
     assert DatabaseJanitor.__module__ == "pytest_postgresql.janitor"
     janitor_module = sys.modules["pytest_postgresql.janitor"]
-    assert getattr(janitor_module, "psycopg") is psycopg
-    assert getattr(janitor_module, "sql") is psycopg.sql
-    assert typing.get_type_hints(DatabaseJanitor.__init__)["isolation_level"] == psycopg.IsolationLevel | None
-    assert typing.get_type_hints(postgresql)["isolation_level"] == psycopg.IsolationLevel | None
-    assert LazyModule("psycopg").connect is psycopg.connect
-    assert LazyAttr("psycopg", "Connection").resolve() is psycopg.Connection
+    assert getattr(janitor_module, "psycopg") is driver
+    assert getattr(janitor_module, "sql") is driver.sql
+    assert typing.get_type_hints(DatabaseJanitor.__init__)["isolation_level"] == driver.IsolationLevel | None
+    assert factory_hints["isolation_level"] == driver.IsolationLevel | None
+    assert LazyModule("psycopg").connect is driver.connect
+    assert LazyAttr("psycopg", "Connection").resolve() is driver.Connection
     assert LazyAttr("psycopg", "Connection").__name__ == "Connection"
 
 
 def test_async_stub_annotations_resolve_driver_types(monkeypatch: pytest.MonkeyPatch) -> None:
     """The missing-asyncio stub keeps a resolvable async connection return type."""
     _skip_unless_psycopg_imports()
+    driver = importlib.import_module("psycopg")
     monkeypatch.setattr(client_module, "pytest_asyncio", None)
     async_inner = postgresql_async("postgresql_proc")
-    assert typing.get_type_hints(async_inner)["return"].__args__[0] is psycopg.AsyncConnection
+    assert typing.get_type_hints(async_inner)["return"].__args__[0] is driver.AsyncConnection
 
 
 def test_get_type_hints_resolve_driver_types_before_cache_population(tmp_path: Path) -> None:
@@ -208,6 +208,39 @@ def test_unknown_lazy_attribute_raises_attribute_error() -> None:
     janitor_module = sys.modules["pytest_postgresql.janitor"]
     with pytest.raises(AttributeError, match="no attribute 'missing'"):
         getattr(janitor_module, "missing")
+
+
+def test_psycopg_import_module_collects_when_libpq_is_missing(tmp_path: Path) -> None:
+    """Collecting this module must succeed when psycopg cannot import libpq."""
+    marker = tmp_path / "psycopg-imported.txt"
+    _write_fake_psycopg(tmp_path, marker)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = _pythonpath(tmp_path)
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    env.pop("PYTEST_PLUGINS", None)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "pytest_postgresql",
+            str(_REPO_ROOT / "tests" / "test_psycopg_import.py"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=60,
+    )
+    output = f"{completed.stdout}\n{completed.stderr}"
+    assert completed.returncode == 0, output
+    assert "ERROR collecting" not in output
+    assert "test_plugin_import_does_not_import_psycopg" in output
+    assert not marker.exists()
 
 
 def test_plugin_import_does_not_import_psycopg(tmp_path: Path) -> None:
