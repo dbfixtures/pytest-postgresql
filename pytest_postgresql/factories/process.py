@@ -40,11 +40,118 @@ logger = logging.getLogger(__name__)
 PortType = port_for.PortType  # mypy requires explicit export
 
 
+def _drop_template_if_running(postgresql_executor: PostgreSQLExecutor, janitor: DatabaseJanitor) -> None:
+    """Drop the template database when the postmaster is still running."""
+    if not postgresql_executor.running():
+        logger.warning(
+            "Skipping template database drop because PostgreSQL is not running (datadir %s)",
+            postgresql_executor.datadir,
+        )
+        return
+    try:
+        janitor.drop()
+    except TimeoutError:
+        if postgresql_executor.running():
+            raise
+        logger.warning(
+            "Skipping template database drop because PostgreSQL exited during teardown (datadir %s)",
+            postgresql_executor.datadir,
+        )
+
+
 def _pg_port(port: PortType | None, config: PostgreSQLConfig, excluded_ports: Iterable[int]) -> int:
     """User specified port, otherwise find an unused port from config."""
     pg_port = get_port(port, excluded_ports) or get_port(config.port, excluded_ports)
-    assert pg_port is not None
+    if pg_port is None:
+        raise PortForException("Unable to find a free TCP port for PostgreSQL.")
     return pg_port
+
+
+def _port_directory(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Return the directory that holds per-port lock files."""
+    port_path = tmp_path_factory.getbasetemp()
+    if hasattr(request.config, "workerinput"):
+        return tmp_path_factory.getbasetemp().parent
+    return port_path
+
+
+def _acquire_port_lock(
+    port: PortType | None,
+    config: PostgreSQLConfig,
+    port_path: Path,
+) -> tuple[int, Path]:
+    """Reserve an unused PostgreSQL port and create its lock file."""
+    used_ports: set[int] = set()
+    attempts = 0
+    while True:
+        try:
+            pg_port = _pg_port(port, config, used_ports)
+            candidate_port_file = port_path / f"postgresql-{pg_port}.port"
+            if pg_port in used_ports:
+                raise PortForException(
+                    f"Port {pg_port} already in use, probably by other instances of the test. "
+                    f"{candidate_port_file} is already used."
+                )
+            used_ports.add(pg_port)
+            with candidate_port_file.open("x") as port_file:
+                port_file.write(f"pg_port {pg_port}\n")
+            return pg_port, candidate_port_file
+        except FileExistsError:
+            if attempts >= config.port_search_count:
+                raise PortForException(
+                    f"Attempted {attempts} times to select ports. "
+                    f"All attempted ports: {', '.join(map(str, used_ports))} are already "
+                    f"in use, probably by other instances of the test."
+                ) from None
+            attempts += 1
+
+
+def _unlink_port_sentinel(port_filename_path: Path | None) -> None:
+    """Remove the port lock file if it was created."""
+    if port_filename_path is not None:
+        port_filename_path.unlink(missing_ok=True)
+
+
+def _stop_executor_best_effort(postgresql_executor: PostgreSQLExecutor | None) -> None:
+    """Stop the executor without masking a later cleanup failure."""
+    if postgresql_executor is None:
+        return
+    try:
+        postgresql_executor.stop()
+    except Exception:
+        logger.exception("Failed to stop PostgreSQL executor during cleanup")
+
+
+def _remove_executor_logfile(postgresql_executor: PostgreSQLExecutor) -> None:
+    """Delete the executor log file when it is still present."""
+    try:
+        logfile = Path(postgresql_executor.logfile)
+        if logfile.is_file():
+            logfile.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Failed to remove PostgreSQL log file during cleanup")
+
+
+def _clean_executor_directory(postgresql_executor: PostgreSQLExecutor) -> None:
+    """Remove the executor data directory without aborting the rest of cleanup."""
+    try:
+        postgresql_executor.clean_directory()
+    except Exception:
+        logger.exception("Failed to clean PostgreSQL data directory during cleanup")
+
+
+def _cleanup_executor_resources(
+    postgresql_executor: PostgreSQLExecutor | None,
+    port_filename_path: Path | None,
+) -> None:
+    """Stop PostgreSQL and remove leftover files after fixture teardown."""
+    try:
+        _stop_executor_best_effort(postgresql_executor)
+    finally:
+        if postgresql_executor is not None:
+            _clean_executor_directory(postgresql_executor)
+            _remove_executor_logfile(postgresql_executor)
+        _unlink_port_sentinel(port_filename_path)
 
 
 def _prepare_dir(tmpdir: Path, pg_port: PortType, session_token: str) -> tuple[Path, Path]:
@@ -65,6 +172,123 @@ def _prepare_dir(tmpdir: Path, pg_port: PortType, session_token: str) -> tuple[P
         with (datadir / "pg_hba.conf").open(mode="a") as conf_file:
             conf_file.write("host all all 0.0.0.0/0 trust\n")
     return datadir, logfile_path
+
+
+def _build_proc_executor(
+    *,
+    postgresql_ctl: str,
+    host: str | None,
+    user: str | None,
+    password: str | None,
+    dbname: str,
+    options: str,
+    unixsocketdir: str | None,
+    startparams: str | None,
+    postgres_options: str | None,
+    create_strategy: str | None,
+    config: PostgreSQLConfig,
+    pg_port: int,
+    datadir: Path,
+    logfile_path: Path,
+) -> PostgreSQLExecutor:
+    """Create a PostgreSQL executor from factory arguments and plugin config."""
+    return PostgreSQLExecutor(
+        executable=postgresql_ctl,
+        host=host or config.host,
+        port=pg_port,
+        user=user or config.user,
+        password=password or config.password,
+        dbname=dbname,
+        options=options or config.options,
+        datadir=str(datadir.resolve()),
+        unixsocketdir=unixsocketdir or config.unixsocketdir,
+        logfile=str(logfile_path.resolve()),
+        startparams=startparams or config.startparams,
+        postgres_options=postgres_options or config.postgres_options,
+        create_strategy=create_strategy if create_strategy is not None else config.create_strategy,
+    )
+
+
+def _postgresql_proc_session(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    executable: str | None,
+    host: str | None,
+    port: PortType | None,
+    user: str | None,
+    password: str | None,
+    dbname: str | None,
+    options: str,
+    startparams: str | None,
+    unixsocketdir: str | None,
+    postgres_options: str | None,
+    load: list[Callable | str | Path] | None,
+    load_autocommit: bool | None,
+    create_strategy: str | None,
+) -> Iterator[PostgreSQLExecutor]:
+    """Start PostgreSQL for a session fixture and tear it down afterwards."""
+    require_psycopg()
+    config = get_config(request)
+    pg_dbname = dbname or config.dbname
+    pg_load = load or config.load
+    postgresql_ctl = _pg_exe(executable, config)
+    port_path = _port_directory(request, tmp_path_factory)
+
+    port_filename_path: Path | None = None
+    postgresql_executor: PostgreSQLExecutor | None = None
+    session_token = str(os.getpid())
+
+    try:
+        pg_port, port_filename_path = _acquire_port_lock(port, config, port_path)
+
+        tmpdir = tmp_path_factory.mktemp(f"pytest-postgresql-{request.fixturename}")
+        if not tmpdir.is_dir():
+            raise RuntimeError(f"pytest temporary directory was not created: {tmpdir}")
+        datadir, logfile_path = _prepare_dir(tmpdir, str(pg_port), session_token)
+
+        postgresql_executor = _build_proc_executor(
+            postgresql_ctl=postgresql_ctl,
+            host=host,
+            user=user,
+            password=password,
+            dbname=pg_dbname,
+            options=options,
+            unixsocketdir=unixsocketdir,
+            startparams=startparams,
+            postgres_options=postgres_options,
+            create_strategy=create_strategy,
+            config=config,
+            pg_port=pg_port,
+            datadir=datadir,
+            logfile_path=logfile_path,
+        )
+        postgresql_executor.start()
+        postgresql_executor.wait_for_postgres()
+        janitor_load_autocommit = config.load_autocommit if load_autocommit is None else load_autocommit
+        janitor = DatabaseJanitor(
+            user=postgresql_executor.user,
+            host=postgresql_executor.host,
+            port=postgresql_executor.port,
+            dbname=postgresql_executor.template_dbname,
+            maintenance_dbname=postgresql_executor.maintenance_dbname,
+            as_template=True,
+            password=postgresql_executor.password,
+            autocommit=janitor_load_autocommit,
+        )
+        if config.drop_test_database:
+            janitor.drop()
+        janitor.init()
+        for load_element in pg_load:
+            janitor.load(load_element)
+
+        yield postgresql_executor
+        # The postmaster can already be gone by session teardown (it exited
+        # or was killed). drop() retries connection failures for the full
+        # connection timeout, which fails the last test in the session.
+        _drop_template_if_running(postgresql_executor, janitor)
+    finally:
+        _cleanup_executor_resources(postgresql_executor, port_filename_path)
 
 
 def postgresql_proc(
@@ -122,117 +346,22 @@ def postgresql_proc(
         :param tmp_path_factory: temporary path object (fixture)
         :returns: tcp executor
         """
-        require_psycopg()
-        config = get_config(request)
-        pg_dbname = dbname or config.dbname
-        pg_load = load or config.load
-        postgresql_ctl = _pg_exe(executable, config)
-        port_path = tmp_path_factory.getbasetemp()
-        if hasattr(request.config, "workerinput"):
-            port_path = tmp_path_factory.getbasetemp().parent
-
-        n = 0
-        used_ports: set[int] = set()
-        port_filename_path: Path | None = None
-        postgresql_executor: PostgreSQLExecutor | None = None
-        session_token = str(os.getpid())
-
-        def _unlink_port_sentinel() -> None:
-            if port_filename_path is not None:
-                port_filename_path.unlink(missing_ok=True)
-
-        def _stop_executor_best_effort() -> None:
-            if postgresql_executor is None:
-                return
-            try:
-                postgresql_executor.stop()
-            except Exception:
-                logger.exception("Failed to stop PostgreSQL executor during cleanup")
-
-        def _cleanup_executor_resources() -> None:
-            try:
-                _stop_executor_best_effort()
-            finally:
-                if postgresql_executor is not None:
-                    try:
-                        postgresql_executor.clean_directory()
-                    except Exception:
-                        logger.exception("Failed to clean PostgreSQL data directory during cleanup")
-                    try:
-                        logfile = Path(postgresql_executor.logfile)
-                        if logfile.is_file():
-                            logfile.unlink(missing_ok=True)
-                    except OSError:
-                        logger.exception("Failed to remove PostgreSQL log file during cleanup")
-                _unlink_port_sentinel()
-
-        try:
-            while True:
-                try:
-                    pg_port = _pg_port(port, config, used_ports)
-                    candidate_port_file = port_path / f"postgresql-{pg_port}.port"
-                    if pg_port in used_ports:
-                        raise PortForException(
-                            f"Port {pg_port} already in use, probably by other instances of the test. "
-                            f"{candidate_port_file} is already used."
-                        )
-                    used_ports.add(pg_port)
-                    with candidate_port_file.open("x") as port_file:
-                        port_file.write(f"pg_port {pg_port}\n")
-                    port_filename_path = candidate_port_file
-                    break
-                except FileExistsError:
-                    if n >= config.port_search_count:
-                        raise PortForException(
-                            f"Attempted {n} times to select ports. "
-                            f"All attempted ports: {', '.join(map(str, used_ports))} are already "
-                            f"in use, probably by other instances of the test."
-                        ) from None
-                    n += 1
-
-            tmpdir = tmp_path_factory.mktemp(f"pytest-postgresql-{request.fixturename}")
-            assert tmpdir.is_dir()
-            datadir, logfile_path = _prepare_dir(tmpdir, str(pg_port), session_token)
-
-            postgresql_executor = PostgreSQLExecutor(
-                executable=postgresql_ctl,
-                host=host or config.host,
-                port=pg_port,
-                user=user or config.user,
-                password=password or config.password,
-                dbname=pg_dbname,
-                options=options or config.options,
-                datadir=str(datadir.resolve()),
-                unixsocketdir=unixsocketdir or config.unixsocketdir,
-                logfile=str(logfile_path.resolve()),
-                startparams=startparams or config.startparams,
-                postgres_options=postgres_options or config.postgres_options,
-                create_strategy=create_strategy if create_strategy is not None else config.create_strategy,
-            )
-            postgresql_executor.start()
-            postgresql_executor.wait_for_postgres()
-            janitor_load_autocommit = config.load_autocommit
-            if load_autocommit is not None:
-                janitor_load_autocommit = load_autocommit
-            janitor = DatabaseJanitor(
-                user=postgresql_executor.user,
-                host=postgresql_executor.host,
-                port=postgresql_executor.port,
-                dbname=postgresql_executor.template_dbname,
-                maintenance_dbname=postgresql_executor.maintenance_dbname,
-                as_template=True,
-                password=postgresql_executor.password,
-                autocommit=janitor_load_autocommit,
-            )
-            if config.drop_test_database:
-                janitor.drop()
-            janitor.init()
-            for load_element in pg_load:
-                janitor.load(load_element)
-
-            yield postgresql_executor
-            janitor.drop()
-        finally:
-            _cleanup_executor_resources()
+        yield from _postgresql_proc_session(
+            request,
+            tmp_path_factory,
+            executable=executable,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            dbname=dbname,
+            options=options,
+            startparams=startparams,
+            unixsocketdir=unixsocketdir,
+            postgres_options=postgres_options,
+            load=load,
+            load_autocommit=load_autocommit,
+            create_strategy=create_strategy,
+        )
 
     return postgresql_proc_fixture

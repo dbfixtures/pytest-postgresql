@@ -25,6 +25,7 @@ def _block_psycopg_import(monkeypatch: pytest.MonkeyPatch) -> None:
     class _BrokenImporter:
         @staticmethod
         def import_module(name: str, package: str | None = None) -> object:
+            """Raise the missing-libpq ImportError for every import."""
             raise ImportError(_LIBPQ_ERROR)
 
     monkeypatch.setattr(psycopg_support, "importlib", _BrokenImporter())
@@ -96,6 +97,34 @@ def test_lazy_psycopg_attributes_match_the_real_module() -> None:
     janitor_module = sys.modules["pytest_postgresql.janitor"]
     assert getattr(janitor_module, "psycopg") is psycopg
     assert getattr(janitor_module, "sql") is psycopg.sql
+
+
+def test_psycopg_imports_is_false_when_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The import probe reports failure when psycopg cannot be imported."""
+
+    def _raise_import_error(name: str, package: str | None = None) -> object:
+        raise ImportError(_LIBPQ_ERROR)
+
+    monkeypatch.setattr(importlib, "import_module", _raise_import_error)
+    assert _psycopg_imports() is False
+
+
+def test_skip_unless_psycopg_imports_skips_when_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Success-path tests skip when this environment cannot import psycopg."""
+
+    def _raise_import_error(name: str, package: str | None = None) -> object:
+        raise ImportError(_LIBPQ_ERROR)
+
+    monkeypatch.setattr(importlib, "import_module", _raise_import_error)
+    with pytest.raises(pytest.skip.Exception, match="psycopg cannot be imported"):
+        _skip_unless_psycopg_imports()
+
+
+def test_pythonpath_appends_existing_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An existing PYTHONPATH is preserved after the fake package and repo root."""
+    monkeypatch.setenv("PYTHONPATH", "existing-path")
+    pythonpath = _pythonpath(tmp_path)
+    assert pythonpath.rsplit(os.pathsep, maxsplit=1)[-1] == "existing-path"
 
 
 def test_unknown_lazy_attribute_raises_attribute_error() -> None:
