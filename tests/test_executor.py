@@ -1315,6 +1315,59 @@ def test_postgres_available_uses_running_and_tcp_checks() -> None:
         assert _postgres_available("127.0.0.1", open_port) is True
 
 
+def test_postgres_available_probes_each_host_in_a_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A comma-separated host list is available when any listed host accepts connections."""
+    closed_port = get_port(None)
+    assert closed_port is not None
+    assert _postgres_available("no-such-host.invalid,127.0.0.1", closed_port) is False
+    assert _postgres_available("", closed_port) is False
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(8)
+        open_port = int(server.getsockname()[1])
+        assert _postgres_available("no-such-host.invalid,127.0.0.1", open_port) is True
+        assert _postgres_available(" 127.0.0.1 , localhost ", open_port) is True
+
+        def _unix_available(host: str, port: int) -> bool:
+            """Treat only the /tmp unix-socket directory as reachable."""
+            return host == "/tmp" and port == open_port
+
+        monkeypatch.setattr(
+            "pytest_postgresql.factories.noprocess._unix_socket_available",
+            _unix_available,
+        )
+        assert _postgres_available("/missing,127.0.0.1", open_port) is True
+        assert _postgres_available("/tmp,no-such-host.invalid", open_port) is True
+        assert _postgres_available("/missing,no-such-host.invalid", open_port) is False
+
+
+def test_postgresql_noproc_drops_template_when_host_list_is_reachable() -> None:
+    """Standalone noproc teardown still drops the template when a listed host is reachable."""
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        open_port = int(server.getsockname()[1])
+        host_list = "no-such-host.invalid,127.0.0.1"
+        fixture_func = postgresql_noproc(host=host_list, port=open_port)
+        raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+        with (
+            patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+            patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+        ):
+            get_config_mock.return_value = _noproc_config_mock(host=host_list, port=open_port)
+            generator = raw_func(MagicMock())
+            next(generator)
+            next(generator, None)
+
+    janitor_mock.drop.assert_called_once()
+
+
 def test_unix_socket_available_connects_to_pgsql_socket(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unix-socket hosts are probed at the PostgreSQL socket path."""
     connected: list[str] = []

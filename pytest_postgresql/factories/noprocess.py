@@ -72,15 +72,36 @@ def _tcp_available(host: str, port: int) -> bool:
         return False
 
 
+def _libpq_hosts(host: str) -> list[str]:
+    """Return individual hosts from a libpq comma-separated host list."""
+    return [entry.strip() for entry in host.split(",") if entry.strip()]
+
+
+def _host_entry_available(host: str, port: int) -> bool:
+    """Probe one host entry as a unix-socket directory or TCP address."""
+    if _is_unix_socket_host(host):
+        logger.debug("Probing PostgreSQL unix-socket host %s on port %s", host, port)
+        return _unix_socket_available(host, port)
+    logger.debug("Probing PostgreSQL TCP host %s on port %s", host, port)
+    return _tcp_available(host, port)
+
+
 def _postgres_available(host: str, port: str | int, executor: object | None = None) -> bool:
     """Return whether the session server can still accept a janitor connection."""
     running = getattr(executor, "running", None)
     if callable(running):
         return bool(running())
     port_number = int(port)
-    if _is_unix_socket_host(host):
-        return _unix_socket_available(host, port_number)
-    return _tcp_available(host, port_number)
+    hosts = _libpq_hosts(host)
+    logger.debug("Probing PostgreSQL availability for hosts %s on port %s", hosts, port_number)
+    available = any(_host_entry_available(entry, port_number) for entry in hosts)
+    logger.debug(
+        "PostgreSQL availability probe result for %s:%s is %s",
+        host,
+        port_number,
+        available,
+    )
+    return available
 
 
 @dataclass(frozen=True)
