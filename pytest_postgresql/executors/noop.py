@@ -43,6 +43,7 @@ class NoopExecutor:
         password: str | None = None,
         maintenance_dbname: str = "postgres",
         create_strategy: str | None = None,
+        hostaddr: str | None = None,
     ):
         """Initialize nooperator executor mock.
 
@@ -56,6 +57,8 @@ class NoopExecutor:
             i.e. reading the server version. Defaults to ``postgres``. Point it at
             a database the user can reach when ``postgres`` is unavailable.
         :param create_strategy: strategy used by client fixtures to clone databases
+        :param hostaddr: optional numeric address captured at noproc setup.
+            ``None`` leaves address selection to libpq.
         """
         self.host = host
         self.port = int(port)
@@ -65,6 +68,7 @@ class NoopExecutor:
         self.dbname = dbname
         self.maintenance_dbname = maintenance_dbname
         self.create_strategy = create_strategy
+        self.hostaddr = hostaddr
         self._version: Any = None
 
     @property
@@ -80,14 +84,17 @@ class NoopExecutor:
             # so connect to the maintenance database instead.
             import psycopg
 
-            with psycopg.connect(
-                dbname=self.maintenance_dbname,
-                user=self.user,
-                host=self.host,
-                port=self.port,
-                password=self.password,
-                options=self.options,
-            ) as connection:
+            connect_kwargs: dict[str, Any] = {
+                "dbname": self.maintenance_dbname,
+                "user": self.user,
+                "host": self.host,
+                "port": self.port,
+                "password": self.password,
+                "options": self.options,
+            }
+            if self.hostaddr is not None:
+                connect_kwargs["hostaddr"] = self.hostaddr
+            with psycopg.connect(**connect_kwargs) as connection:
                 version = str(connection.info.server_version)
                 # Pad the version for releases before 10
                 # if not we get 90524 instead of 090524

@@ -17,9 +17,13 @@
 # along with pytest-postgresql.  If not, see <http://www.gnu.org/licenses/>.
 """Fixture factory for existing postgresql server."""
 
+import importlib
 import logging
 import os
-import socket
+import platform
+import shutil
+import subprocess
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +38,21 @@ from pytest_postgresql.janitor import DatabaseJanitor
 
 logger = logging.getLogger(__name__)
 
+_STANDALONE_PROBE_ATTEMPTS = 3
+_STANDALONE_PROBE_DELAY_SECONDS = 1.0
+_PROBE_CONNECT_TIMEOUT = 2
+_UNREACHABLE_MARKERS = (
+    "connection timeout expired",
+    "failed to resolve host",
+    "could not translate host name",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "connection refused",
+    "no such file or directory",
+    "network is unreachable",
+    "network is down",
+)
+
 
 def xdistify_dbname(dbname: str) -> str:
     """Modify the database name depending on the presence and usage of xdist."""
@@ -43,65 +62,328 @@ def xdistify_dbname(dbname: str) -> str:
     return dbname
 
 
-def _is_unix_socket_host(host: str) -> bool:
-    """PostgreSQL treats absolute paths as unix-socket directories."""
-    return host.startswith("/")
+def _psycopg() -> Any:
+    """Return psycopg after the fixture has already required a working driver."""
+    return importlib.import_module("psycopg")
 
 
-def _unix_socket_available(host: str, port: int) -> bool:
-    """Return whether a PostgreSQL unix socket accepts connections."""
-    unix_family = getattr(socket, "AF_UNIX", None)
-    if unix_family is None:
-        return False
-    address = f"{host.rstrip('/')}/.s.PGSQL.{port}"
+def _user_service_file() -> Path | None:
+    """Return the per-user libpq service file path, matching libpq lookup."""
+    configured = os.environ.get("PGSERVICEFILE")
+    if configured:
+        return Path(configured)
+    if platform.system() == "Windows":
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            logger.debug("APPDATA is unset; skipping the Windows per-user PostgreSQL service file")
+            return None
+        return Path(appdata) / "postgresql" / ".pg_service.conf"
+    return Path.home() / ".pg_service.conf"
+
+
+def _pg_config_sysconfdir() -> Path | None:
+    """Return libpq's compiled system configuration directory when pg_config is available."""
+    pg_config = shutil.which("pg_config")
+    if pg_config is None:
+        logger.debug("pg_config is not on PATH; default PostgreSQL system service directory is unknown")
+        return None
     try:
-        with socket.socket(unix_family, socket.SOCK_STREAM) as unix_socket:
-            unix_socket.settimeout(1)
-            unix_socket.connect(address)
-            return True
-    except OSError:
-        return False
+        result = subprocess.run(
+            [pg_config, "--sysconfdir"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        logger.debug("Could not read the PostgreSQL system configuration directory from pg_config", exc_info=True)
+        return None
+    sysconf = result.stdout.strip()
+    if result.returncode != 0 or not sysconf:
+        logger.debug("pg_config --sysconfdir failed with status %s", result.returncode)
+        return None
+    logger.debug("Resolved PostgreSQL system configuration directory %s", sysconf)
+    return Path(sysconf)
 
 
-def _tcp_available(host: str, port: int) -> bool:
-    """Return whether a TCP listener accepts connections."""
+def _system_service_file() -> Path | None:
+    """Return the system pg_service.conf path, honouring PGSYSCONFDIR when set."""
+    sysconf = os.environ.get("PGSYSCONFDIR")
+    if sysconf:
+        return Path(sysconf) / "pg_service.conf"
+    default_sysconf = _pg_config_sysconfdir()
+    if default_sysconf is None:
+        return None
+    return default_sysconf / "pg_service.conf"
+
+
+def _service_file_candidates() -> list[Path]:
+    """Return libpq service files that may define PGSERVICE, user file first."""
+    candidates: list[Path] = []
+    user_file = _user_service_file()
+    if user_file is not None:
+        candidates.append(user_file)
+    system_file = _system_service_file()
+    if system_file is not None:
+        candidates.append(system_file)
+    return candidates
+
+
+def _service_section_name(line: str) -> str | None:
+    """Return the section name from a libpq service-file header line."""
+    if not line.startswith("[") or "]" not in line:
+        return None
+    return line[1 : line.index("]")]
+
+
+def _scan_service_lines(lines: list[str], service_name: str) -> tuple[bool, str | None]:
+    """Scan service-file lines until the selected section ends."""
+    in_section = False
+    found = False
+    hostaddr: str | None = None
+    hostaddr_seen = False
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        section_name = _service_section_name(line)
+        if section_name is not None:
+            if found:
+                break
+            in_section = section_name == service_name
+            found = in_section
+            continue
+        if in_section:
+            hostaddr_seen, hostaddr = _first_service_hostaddr(
+                line,
+                hostaddr_seen=hostaddr_seen,
+                hostaddr=hostaddr,
+            )
+    return found, hostaddr
+
+
+def _first_service_hostaddr(
+    line: str,
+    *,
+    hostaddr_seen: bool,
+    hostaddr: str | None,
+) -> tuple[bool, str | None]:
+    """Keep the first hostaddr value from a service section."""
+    if hostaddr_seen or "=" not in line:
+        return hostaddr_seen, hostaddr
+    key, value = line.split("=", 1)
+    if key.strip() != "hostaddr":
+        return hostaddr_seen, hostaddr
+    stripped = value.strip()
+    return True, stripped or None
+
+
+def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[bool, str | None]:
+    """Return whether the service section exists and any hostaddr it defines.
+
+    Parsing stops at the end of the selected section, matching libpq. Later
+    duplicate sections therefore do not invalidate the selected service.
+    """
     try:
-        with socket.create_connection((host, port), timeout=1):
-            return True
+        lines = candidate.read_bytes().decode("utf-8", errors="surrogateescape").splitlines()
     except OSError:
+        logger.debug("Could not read PostgreSQL service file %s", candidate, exc_info=True)
+        return False, None
+    found, hostaddr = _scan_service_lines(lines, service_name)
+    if found and hostaddr:
+        logger.debug("Read hostaddr %s from PostgreSQL service %s in %s", hostaddr, service_name, candidate)
+    elif found:
+        logger.debug("PostgreSQL service %s in %s has no hostaddr", service_name, candidate)
+    return found, hostaddr
+
+
+def _service_lookup() -> tuple[bool, str | None]:
+    """Return whether PGSERVICE was found and any hostaddr from the winning file."""
+    service_name = os.environ.get("PGSERVICE")
+    if not service_name:
+        return False, None
+    explicit_user_file = os.environ.get("PGSERVICEFILE")
+    for index, candidate in enumerate(_service_file_candidates()):
+        if not candidate.is_file():
+            if explicit_user_file and index == 0:
+                logger.debug(
+                    "PGSERVICEFILE %s is missing; libpq will not fall back to the system service file",
+                    candidate,
+                )
+                return False, None
+            continue
+        section_found, hostaddr = _hostaddr_from_service_file(candidate, service_name)
+        if section_found:
+            return True, hostaddr
+    logger.debug("PGSERVICE %s was not found in the readable service files", service_name)
+    return False, None
+
+
+def _captured_hostaddr() -> str | None:
+    """Return the hostaddr fixture-owned connections must keep using."""
+    service_found, service_hostaddr = _service_lookup()
+    if service_hostaddr:
+        logger.debug("Captured PGSERVICE hostaddr %s for noproc connections", service_hostaddr)
+        return service_hostaddr
+    env_hostaddr = os.environ.get("PGHOSTADDR")
+    if env_hostaddr:
+        logger.debug("Captured PGHOSTADDR %s for noproc connections", env_hostaddr)
+        return env_hostaddr
+    if service_found:
+        logger.debug("PGSERVICE has no hostaddr; freezing an empty hostaddr")
+        return ""
+    if os.environ.get("PGSERVICE"):
+        logger.debug("PGSERVICE is set but the service file could not be resolved; leaving address selection to libpq")
+        return None
+    logger.debug("No PGHOSTADDR was set after noproc setup; freezing an empty hostaddr")
+    return ""
+
+
+def _server_unreachable(exc: BaseException) -> bool:
+    """Return whether a libpq error means the server never answered."""
+    if getattr(exc, "sqlstate", None):
+        logger.debug("libpq probe reached PostgreSQL with sqlstate %s", getattr(exc, "sqlstate", None))
         return False
+    message = str(exc).lower()
+    unreachable = any(marker in message for marker in _UNREACHABLE_MARKERS)
+    logger.debug("libpq probe error classified unreachable=%s: %s", unreachable, exc)
+    return unreachable
 
 
-def _libpq_hosts(host: str) -> list[str]:
-    """Return individual hosts from a libpq comma-separated host list."""
-    return [entry.strip() for entry in host.split(",") if entry.strip()]
+def _libpq_available(
+    *,
+    host: str,
+    port: str | int,
+    user: str,
+    password: str | None,
+    dbname: str,
+    hostaddr: str | None,
+) -> bool:
+    """Return whether libpq can reach PostgreSQL with the janitor connection parameters."""
+    psycopg_mod = _psycopg()
+    logger.debug(
+        "Probing PostgreSQL with libpq host=%s port=%s hostaddr=%s dbname=%s user=%s",
+        host,
+        port,
+        hostaddr,
+        dbname,
+        user,
+    )
+    connect_kwargs: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": password,
+        "dbname": dbname,
+        "connect_timeout": _PROBE_CONNECT_TIMEOUT,
+    }
+    if hostaddr is not None:
+        connect_kwargs["hostaddr"] = hostaddr
+    try:
+        conn = psycopg_mod.connect(**connect_kwargs)
+    except psycopg_mod.Error as exc:
+        available = not _server_unreachable(exc)
+        logger.debug("PostgreSQL libpq probe result for %s:%s is %s", host, port, available)
+        return available
+    conn.close()
+    logger.debug("PostgreSQL libpq probe connected to %s:%s", host, port)
+    return True
 
 
-def _host_entry_available(host: str, port: int) -> bool:
-    """Probe one host entry as a unix-socket directory or TCP address."""
-    if _is_unix_socket_host(host):
-        logger.debug("Probing PostgreSQL unix-socket host %s on port %s", host, port)
-        return _unix_socket_available(host, port)
-    logger.debug("Probing PostgreSQL TCP host %s on port %s", host, port)
-    return _tcp_available(host, port)
-
-
-def _postgres_available(host: str, port: str | int, executor: object | None = None) -> bool:
+def _postgres_available(
+    host: str,
+    port: str | int,
+    executor: object | None = None,
+    *,
+    user: str = "postgres",
+    password: str | None = None,
+    dbname: str = "postgres",
+    hostaddr: str | None = None,
+) -> bool:
     """Return whether the session server can still accept a janitor connection."""
     running = getattr(executor, "running", None)
     if callable(running):
-        return bool(running())
-    port_number = int(port)
-    hosts = _libpq_hosts(host)
-    logger.debug("Probing PostgreSQL availability for hosts %s on port %s", hosts, port_number)
-    available = any(_host_entry_available(entry, port_number) for entry in hosts)
-    logger.debug(
-        "PostgreSQL availability probe result for %s:%s is %s",
-        host,
-        port_number,
-        available,
+        available = bool(running())
+        logger.debug("PostgreSQL executor running() probe result is %s", available)
+        return available
+    return _libpq_available(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        dbname=dbname,
+        hostaddr=hostaddr,
     )
-    return available
+
+
+def _probe_kwargs(noop_exec: NoopExecutor, hostaddr: str | None) -> dict[str, Any]:
+    """Return the libpq probe arguments for one noproc executor."""
+    return {
+        "user": noop_exec.user,
+        "password": noop_exec.password,
+        "dbname": noop_exec.maintenance_dbname,
+        "hostaddr": hostaddr,
+    }
+
+
+def _available_for_cleanup(
+    noop_exec: NoopExecutor,
+    executor: object | None,
+    hostaddr: str | None,
+) -> bool:
+    """Return whether teardown should still attempt to drop the template database."""
+    probe_kwargs = _probe_kwargs(noop_exec, hostaddr)
+    if _postgres_available(str(noop_exec.host), noop_exec.port, executor, **probe_kwargs):
+        return True
+    running = getattr(executor, "running", None)
+    if callable(running):
+        return False
+    for attempt in range(2, _STANDALONE_PROBE_ATTEMPTS + 1):
+        logger.debug(
+            "Retrying standalone PostgreSQL availability probe %s/%s for %s:%s",
+            attempt,
+            _STANDALONE_PROBE_ATTEMPTS,
+            noop_exec.host,
+            noop_exec.port,
+        )
+        time.sleep(_STANDALONE_PROBE_DELAY_SECONDS)
+        if _postgres_available(str(noop_exec.host), noop_exec.port, executor, **probe_kwargs):
+            return True
+    return False
+
+
+def _same_endpoint(executor: object, host: str, port: str | int) -> bool:
+    """Return whether an executor describes the resolved noproc endpoint."""
+    executor_host = getattr(executor, "host", None)
+    executor_port = getattr(executor, "port", None)
+    if executor_host is None or executor_port is None:
+        return False
+    return str(executor_host) == str(host) and int(executor_port) == int(port)
+
+
+def _teardown_executor(
+    depends_on: str | None,
+    base: object | None,
+    noop_exec: NoopExecutor,
+    hostaddr: str | None,
+) -> object | None:
+    """Choose the executor used to decide whether template cleanup can run."""
+    if not depends_on or base is None:
+        return noop_exec
+    if hostaddr:
+        logger.debug("Captured hostaddr is set; probing the effective address instead of the depended-on executor")
+        return None
+    if _same_endpoint(base, str(noop_exec.host), noop_exec.port):
+        logger.debug("Using depended-on executor %s:%s for teardown checks", noop_exec.host, noop_exec.port)
+        return base
+    logger.debug(
+        "Depended-on executor %s:%s differs from resolved endpoint %s:%s; probing the resolved server",
+        getattr(base, "host", None),
+        getattr(base, "port", None),
+        noop_exec.host,
+        noop_exec.port,
+    )
+    return None
 
 
 @dataclass(frozen=True)
@@ -116,6 +398,21 @@ class _NoprocConnection:
     maintenance_dbname: str
     template_dbname: str | None
     base: Any
+
+
+def _hostaddr_for_noproc(connection: _NoprocConnection) -> str | None:
+    """Reuse a depended-on fixture's captured hostaddr when the endpoint is unchanged."""
+    base = connection.base
+    base_hostaddr = getattr(base, "hostaddr", None)
+    if (
+        base is not None
+        and isinstance(base_hostaddr, str)
+        and str(getattr(base, "host", "")) == str(connection.host)
+        and int(getattr(base, "port", -1)) == int(connection.port)
+    ):
+        logger.debug("Inherited captured hostaddr %r from depended-on fixture", base_hostaddr)
+        return base_hostaddr
+    return _captured_hostaddr()
 
 
 def _resolve_noproc_connection(
@@ -159,10 +456,10 @@ def _drop_template_if_available(
     janitor: DatabaseJanitor,
     noop_exec: NoopExecutor,
     executor: object | None,
+    hostaddr: str | None,
 ) -> None:
     """Drop the template database when the session server is still reachable."""
-    host = str(noop_exec.host)
-    if not _postgres_available(host, noop_exec.port, executor):
+    if not _available_for_cleanup(noop_exec, executor, hostaddr):
         logger.warning(
             "Skipping template database drop because PostgreSQL is not available (%s:%s)",
             noop_exec.host,
@@ -172,7 +469,12 @@ def _drop_template_if_available(
     try:
         janitor.drop()
     except TimeoutError:
-        if _postgres_available(host, noop_exec.port, executor):
+        if _postgres_available(
+            str(noop_exec.host),
+            noop_exec.port,
+            executor,
+            **_probe_kwargs(noop_exec, hostaddr),
+        ):
             raise
         logger.warning(
             "Skipping template database drop because PostgreSQL exited during teardown (%s:%s)",
@@ -218,6 +520,7 @@ def _postgresql_noproc_session(
         options=options,
         maintenance_dbname=maintenance_dbname,
     )
+    hostaddr = _hostaddr_for_noproc(connection)
     pg_load = load or config.load
     janitor_load_autocommit = config.load_autocommit if load_autocommit is None else load_autocommit
     noop_exec = NoopExecutor(
@@ -229,6 +532,7 @@ def _postgresql_noproc_session(
         options=connection.options,
         maintenance_dbname=connection.maintenance_dbname,
         create_strategy=create_strategy if create_strategy is not None else config.create_strategy,
+        hostaddr=hostaddr,
     )
     janitor = DatabaseJanitor(
         user=noop_exec.user,
@@ -240,20 +544,33 @@ def _postgresql_noproc_session(
         as_template=True,
         password=noop_exec.password,
         autocommit=janitor_load_autocommit,
+        hostaddr=hostaddr,
     )
-    if config.drop_test_database:
-        janitor.drop()
-    janitor.init()
+    setup_failed = False
+    template_created = False
     try:
+        if config.drop_test_database:
+            janitor.drop()
+        janitor.init()
+        template_created = True
         for load_element in pg_load:
             janitor.load(load_element)
         yield noop_exec
+    except BaseException:
+        setup_failed = True
+        raise
     finally:
         # Session teardown can run after the depended-on postmaster has
         # already exited. drop() would then retry connection failures for
         # the full connection timeout and fail the last test.
-        teardown_executor = connection.base if depends_on else noop_exec
-        _drop_template_if_available(janitor, noop_exec, teardown_executor)
+        if template_created:
+            try:
+                teardown_executor = _teardown_executor(depends_on, connection.base, noop_exec, hostaddr)
+                _drop_template_if_available(janitor, noop_exec, teardown_executor, hostaddr)
+            except Exception:
+                if not setup_failed:
+                    raise
+                logger.exception("Template cleanup failed while another error was already propagating")
 
 
 def postgresql_noproc(

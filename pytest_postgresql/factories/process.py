@@ -112,14 +112,16 @@ def _unlink_port_sentinel(port_filename_path: Path | None) -> None:
         port_filename_path.unlink(missing_ok=True)
 
 
-def _stop_executor_best_effort(postgresql_executor: PostgreSQLExecutor | None) -> None:
-    """Stop the executor without masking a later cleanup failure."""
+def _stop_executor_best_effort(postgresql_executor: PostgreSQLExecutor | None) -> Exception | None:
+    """Stop the executor and return any shutdown error after logging it."""
     if postgresql_executor is None:
-        return
+        return None
     try:
         postgresql_executor.stop()
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to stop PostgreSQL executor during cleanup")
+        return exc
+    return None
 
 
 def _remove_executor_logfile(postgresql_executor: PostgreSQLExecutor) -> None:
@@ -145,13 +147,22 @@ def _cleanup_executor_resources(
     port_filename_path: Path | None,
 ) -> None:
     """Stop PostgreSQL and remove leftover files after fixture teardown."""
+    stop_error: Exception | None = None
     try:
-        _stop_executor_best_effort(postgresql_executor)
+        stop_error = _stop_executor_best_effort(postgresql_executor)
     finally:
+        still_running = postgresql_executor is not None and postgresql_executor.running()
         if postgresql_executor is not None:
             _clean_executor_directory(postgresql_executor)
-            _remove_executor_logfile(postgresql_executor)
-        _unlink_port_sentinel(port_filename_path)
+            still_running = postgresql_executor.running()
+            if still_running:
+                logger.warning("Keeping PostgreSQL log and port reservation because the postmaster is still running")
+            else:
+                _remove_executor_logfile(postgresql_executor)
+        if not still_running:
+            _unlink_port_sentinel(port_filename_path)
+    if stop_error is not None and postgresql_executor is not None and postgresql_executor.running():
+        raise stop_error
 
 
 def _prepare_dir(tmpdir: Path, pg_port: PortType, session_token: str) -> tuple[Path, Path]:
@@ -238,6 +249,7 @@ def _postgresql_proc_session(
     port_filename_path: Path | None = None
     postgresql_executor: PostgreSQLExecutor | None = None
     session_token = str(os.getpid())
+    session_failed = False
 
     try:
         pg_port, port_filename_path = _acquire_port_lock(port, config, port_path)
@@ -287,8 +299,16 @@ def _postgresql_proc_session(
         # or was killed). drop() retries connection failures for the full
         # connection timeout, which fails the last test in the session.
         _drop_template_if_running(postgresql_executor, janitor)
+    except BaseException:
+        session_failed = True
+        raise
     finally:
-        _cleanup_executor_resources(postgresql_executor, port_filename_path)
+        try:
+            _cleanup_executor_resources(postgresql_executor, port_filename_path)
+        except Exception:
+            if not session_failed:
+                raise
+            logger.exception("PostgreSQL shutdown failed while another error was already propagating")
 
 
 def postgresql_proc(

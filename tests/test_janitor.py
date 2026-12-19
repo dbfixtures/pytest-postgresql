@@ -1,6 +1,7 @@
 """Database Janitor tests."""
 
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +14,7 @@ from psycopg import AsyncCursor
 from pytest_postgresql.executors import PostgreSQLExecutor
 from pytest_postgresql.factories.noprocess import xdistify_dbname
 from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseJanitor
+from pytest_postgresql.loader import sql
 
 TEST_SQL_FILE = Path(__file__).resolve().parent / "test_sql" / "test.sql"
 
@@ -41,6 +43,27 @@ async def test_version_is_deprecated_async(version: Any) -> None:
     with pytest.warns(DeprecationWarning, match="version argument is deprecated"):
         janitor = AsyncDatabaseJanitor(user="user", host="host", port="1234", dbname="database_name", version=version)
     assert janitor.version == VERSION
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_passes_hostaddr_when_configured(connect_mock: MagicMock) -> None:
+    """A configured hostaddr is forwarded to the janitor connection."""
+    janitor = DatabaseJanitor(
+        user="user",
+        host="database.invalid",
+        port="1234",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    with janitor.cursor():
+        connect_mock.assert_called_once_with(
+            dbname="postgres",
+            user="user",
+            password=None,
+            host="database.invalid",
+            port="1234",
+            hostaddr="127.0.0.1",
+        )
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")
@@ -235,6 +258,58 @@ async def test_janitor_populate_async(connect_mock: MagicMock, load_database: st
     await janitor.load(load_database)
     assert connect_mock.called
     assert connect_mock.call_args.kwargs == call_kwargs
+
+
+@patch("psycopg.connect")
+def test_janitor_sql_load_passes_hostaddr(connect_mock: MagicMock, tmp_path: Path) -> None:
+    """Built-in SQL loaders receive the janitor hostaddr."""
+    sql_file = tmp_path / "seed.sql"
+    sql_file.write_text("SELECT 1;", encoding="utf-8")
+    conn_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = conn_mock
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(sql_file)
+    connect_mock.assert_called_once_with(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        password=None,
+        autocommit=False,
+        hostaddr="127.0.0.1",
+    )
+
+
+@patch("psycopg.connect")
+def test_janitor_partial_sql_load_passes_hostaddr(connect_mock: MagicMock, tmp_path: Path) -> None:
+    """A partial around the built-in SQL loader still receives the janitor hostaddr."""
+    sql_file = tmp_path / "seed.sql"
+    sql_file.write_text("SELECT 1;", encoding="utf-8")
+    conn_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = conn_mock
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(sql, sql_file))
+    connect_mock.assert_called_once_with(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        password=None,
+        autocommit=False,
+        hostaddr="127.0.0.1",
+    )
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")

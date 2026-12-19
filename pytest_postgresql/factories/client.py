@@ -24,13 +24,15 @@ libpq while pytest loads the plugin and abort unrelated runs when libpq is missi
 from __future__ import annotations
 
 import importlib
+import logging
+import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from pytest_postgresql._asyncio_compat import mark_postgresql_async_fixture, supports_loop_factories
-from pytest_postgresql._psycopg import require_psycopg
+from pytest_postgresql._psycopg import bind_client_driver_attrs, require_psycopg
 from pytest_postgresql.config import get_config
 from pytest_postgresql.executors import NoopExecutor, PostgreSQLExecutor
 from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseCreationStrategy, DatabaseJanitor, FileCopyMethod
@@ -38,6 +40,8 @@ from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseCreationStra
 if TYPE_CHECKING:
     import psycopg
     from psycopg import AsyncConnection, Connection
+else:
+    bind_client_driver_attrs(sys.modules[__name__])
 
 _CREATE_STRATEGY_OPTIONS: dict[str | None, tuple[DatabaseCreationStrategy | None, FileCopyMethod | None]] = {
     None: (None, None),
@@ -52,9 +56,43 @@ except ImportError:
     _pytest_asyncio = None  # type: ignore[assignment]
 
 pytest_asyncio = _pytest_asyncio
+logger = logging.getLogger(__name__)
 
 
-def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]:
+def _executor_hostaddr(proc_fixture: PostgreSQLExecutor | NoopExecutor) -> str | None:
+    """Return a captured hostaddr when the process fixture recorded one."""
+    hostaddr = getattr(proc_fixture, "hostaddr", None)
+    if isinstance(hostaddr, str):
+        logger.debug("Using captured hostaddr %r from process fixture", hostaddr)
+        return hostaddr
+    return None
+
+
+def _client_connect_kwargs(
+    *,
+    dbname: str,
+    user: str,
+    password: str | None,
+    host: str,
+    port: str | int,
+    options: str,
+    hostaddr: str | None,
+) -> dict[str, Any]:
+    """Return libpq connection parameters for a client fixture."""
+    connect_kwargs: dict[str, Any] = {
+        "dbname": dbname,
+        "user": user,
+        "password": password,
+        "host": host,
+        "port": port,
+        "options": options,
+    }
+    if hostaddr is not None:
+        connect_kwargs["hostaddr"] = hostaddr
+    return connect_kwargs
+
+
+def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], AsyncIterator[psycopg.AsyncConnection]]:
     """Return a sync fixture stub that raises when pytest-asyncio is missing or too old."""
 
     @pytest.fixture
@@ -67,7 +105,7 @@ def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], As
 
     mark_postgresql_async_fixture(postgresql_async_stub)
     return cast(
-        "Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]",
+        "Callable[[pytest.FixtureRequest], AsyncIterator[psycopg.AsyncConnection]]",
         postgresql_async_stub,
     )
 
@@ -76,7 +114,7 @@ def postgresql(
     process_fixture_name: str,
     dbname: str | None = None,
     isolation_level: psycopg.IsolationLevel | None = None,
-) -> Callable[[pytest.FixtureRequest], Iterator[Connection]]:
+) -> Callable[[pytest.FixtureRequest], Iterator[psycopg.Connection]]:
     """Return connection fixture factory for PostgreSQL.
 
     :param process_fixture_name: name of the process fixture
@@ -87,7 +125,7 @@ def postgresql(
     """
 
     @pytest.fixture
-    def postgresql_factory(request: pytest.FixtureRequest) -> Iterator[Connection]:
+    def postgresql_factory(request: pytest.FixtureRequest) -> Iterator[psycopg.Connection]:
         """Fixture connection factory for PostgreSQL.
 
         :param request: fixture request object
@@ -107,6 +145,7 @@ def postgresql(
         pg_options = proc_fixture.options
         pg_db = dbname or proc_fixture.dbname
         strategy, copy_method = _CREATE_STRATEGY_OPTIONS[proc_fixture.create_strategy]
+        pg_hostaddr = _executor_hostaddr(proc_fixture)
         janitor = DatabaseJanitor(
             user=pg_user,
             host=pg_host,
@@ -118,17 +157,21 @@ def postgresql(
             isolation_level=isolation_level,
             strategy=strategy,
             copy_method=copy_method,
+            hostaddr=pg_hostaddr,
         )
         if config.drop_test_database:
             janitor.drop()
         with janitor:
             db_connection: Connection = psycopg.connect(
-                dbname=pg_db,
-                user=pg_user,
-                password=pg_password,
-                host=pg_host,
-                port=pg_port,
-                options=pg_options,
+                **_client_connect_kwargs(
+                    dbname=pg_db,
+                    user=pg_user,
+                    password=pg_password,
+                    host=pg_host,
+                    port=pg_port,
+                    options=pg_options,
+                    hostaddr=pg_hostaddr,
+                )
             )
             try:
                 if isolation_level is not None:
@@ -144,7 +187,7 @@ def postgresql_async(
     process_fixture_name: str,
     dbname: str | None = None,
     isolation_level: psycopg.IsolationLevel | None = None,
-) -> Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]:
+) -> Callable[[pytest.FixtureRequest], AsyncIterator[psycopg.AsyncConnection]]:
     """Return async connection fixture factory for PostgreSQL.
 
     Requires ``pytest-asyncio`` >= 1.4 (install via ``pip install pytest-postgresql[async]``).
@@ -159,7 +202,7 @@ def postgresql_async(
         return _postgresql_async_unavailable_stub()
 
     @pytest_asyncio.fixture
-    async def postgresql_async_factory(request: pytest.FixtureRequest) -> AsyncIterator[AsyncConnection]:
+    async def postgresql_async_factory(request: pytest.FixtureRequest) -> AsyncIterator[psycopg.AsyncConnection]:
         """Async connection fixture factory for PostgreSQL.
 
         :param request: fixture request object
@@ -179,6 +222,7 @@ def postgresql_async(
         pg_options = proc_fixture.options
         pg_db = dbname or proc_fixture.dbname
         strategy, copy_method = _CREATE_STRATEGY_OPTIONS[proc_fixture.create_strategy]
+        pg_hostaddr = _executor_hostaddr(proc_fixture)
         janitor = AsyncDatabaseJanitor(
             user=pg_user,
             host=pg_host,
@@ -190,17 +234,21 @@ def postgresql_async(
             isolation_level=isolation_level,
             strategy=strategy,
             copy_method=copy_method,
+            hostaddr=pg_hostaddr,
         )
         if config.drop_test_database:
             await janitor.drop()
         async with janitor:
             db_connection: AsyncConnection = await async_connection_cls.connect(
-                dbname=pg_db,
-                user=pg_user,
-                password=pg_password,
-                host=pg_host,
-                port=pg_port,
-                options=pg_options,
+                **_client_connect_kwargs(
+                    dbname=pg_db,
+                    user=pg_user,
+                    password=pg_password,
+                    host=pg_host,
+                    port=pg_port,
+                    options=pg_options,
+                    hostaddr=pg_hostaddr,
+                )
             )
             try:
                 if isolation_level is not None:
@@ -211,7 +259,7 @@ def postgresql_async(
 
     mark_postgresql_async_fixture(postgresql_async_factory)
     return cast(
-        "Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]",
+        "Callable[[pytest.FixtureRequest], AsyncIterator[psycopg.AsyncConnection]]",
         postgresql_async_factory,
     )
 

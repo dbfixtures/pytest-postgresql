@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import sys
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
@@ -18,13 +19,16 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 
 from packaging.version import Version, parse
 
+from pytest_postgresql._psycopg import bind_janitor_driver_attrs
 from pytest_postgresql.loader import build_loader, sql_async
+from pytest_postgresql.loader import sql as sql_loader
 from pytest_postgresql.retry import retry, retry_async
 
 if TYPE_CHECKING:
     import psycopg
     import psycopg.sql as sql
-    from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor
+else:
+    bind_janitor_driver_attrs(sys.modules[__name__])
 
 DatabaseJanitorType = TypeVar("DatabaseJanitorType", bound="DatabaseJanitor")
 AsyncDatabaseJanitorType = TypeVar("AsyncDatabaseJanitorType", bound="AsyncDatabaseJanitor")
@@ -48,6 +52,7 @@ class BaseDatabaseJanitor:
     user: str
     password: str | None
     host: str
+    hostaddr: str | None
     port: str | int
     dbname: str
     template_dbname: str | None
@@ -66,6 +71,7 @@ class BaseDatabaseJanitor:
         user: str,
         host: str,
         port: str | int,
+        hostaddr: str | None = None,
         version: str | float | Version | None = None,
         dbname: str,
         template_dbname: str | None = None,
@@ -83,6 +89,8 @@ class BaseDatabaseJanitor:
         :param user: postgresql username
         :param host: postgresql host
         :param port: postgresql port
+        :param hostaddr: optional numeric address passed to libpq instead of
+            resolving ``host``. ``None`` leaves address selection to libpq.
         :param dbname: database name
         :param template_dbname: template database name to clone from
         :param maintenance_dbname: database to connect to in order to create and
@@ -109,6 +117,7 @@ class BaseDatabaseJanitor:
         self.user = user
         self.password = password
         self.host = host
+        self.hostaddr = hostaddr
         self.port = port
         self.dbname = dbname
         self.template_dbname = template_dbname
@@ -135,6 +144,39 @@ class BaseDatabaseJanitor:
     def is_template(self) -> bool:
         """Determine whether the janitor maintains template or database."""
         return self.as_template
+
+    def _connect_kwargs(self, dbname: str | None = None) -> dict[str, Any]:
+        """Return libpq connection parameters for janitor admin connections."""
+        connect_kwargs: dict[str, Any] = {
+            "dbname": dbname or self.maintenance_dbname,
+            "user": self.user,
+            "password": self.password,
+            "host": self.host,
+            "port": self.port,
+        }
+        if self.hostaddr is not None:
+            connect_kwargs["hostaddr"] = self.hostaddr
+        return connect_kwargs
+
+    def _loader_kwargs(self, load: Callable | str | Path) -> dict[str, Any]:
+        """Return loader connection arguments shared by built-in and custom loaders."""
+        loader_kwargs: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "dbname": self.dbname,
+            "password": self.password,
+            "autocommit": self.autocommit,
+        }
+        return loader_kwargs
+
+    def _loader_kwargs_for(self, load: Callable | str | Path, loader: Callable[..., Any]) -> dict[str, Any]:
+        """Return loader arguments, adding hostaddr only for the built-in SQL loaders."""
+        loader_kwargs = self._loader_kwargs(load)
+        loader_func = getattr(loader, "func", loader)
+        if self.hostaddr is not None and loader_func in {sql_loader, sql_async}:
+            loader_kwargs["hostaddr"] = self.hostaddr
+        return loader_kwargs
 
     def _build_create_database_sql(self) -> sql.Composed:
         """Build the CREATE DATABASE statement for janitor init."""
@@ -178,7 +220,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
             cur.execute(query)
 
     @staticmethod
-    def _database_exists(cur: Cursor, dbname: str) -> bool:
+    def _database_exists(cur: psycopg.Cursor, dbname: str) -> bool:
         cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
         return cur.fetchone() is not None
 
@@ -198,13 +240,13 @@ class DatabaseJanitor(BaseDatabaseJanitor):
             cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(self.dbname)))
 
     @staticmethod
-    def _dont_datallowconn(cur: Cursor, dbname: str) -> None:
+    def _dont_datallowconn(cur: psycopg.Cursor, dbname: str) -> None:
         sql = _psycopg_sql()
 
         cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
     @staticmethod
-    def _terminate_connection(cur: Cursor, dbname: str) -> None:
+    def _terminate_connection(cur: psycopg.Cursor, dbname: str) -> None:
         cur.execute(
             "SELECT pg_terminate_backend(pg_stat_activity.pid) "
             "FROM pg_stat_activity "
@@ -223,17 +265,10 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
         """
         _loader = build_loader(load)
-        _loader(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            dbname=self.dbname,
-            password=self.password,
-            autocommit=self.autocommit,
-        )
+        _loader(**self._loader_kwargs_for(load, _loader))
 
     @contextmanager
-    def cursor(self, dbname: str | None = None) -> Generator[Cursor, None, None]:
+    def cursor(self, dbname: str | None = None) -> Generator[psycopg.Cursor, None, None]:
         """Return postgresql cursor.
 
         :param dbname: database to connect to. Defaults to the janitor's
@@ -241,17 +276,8 @@ class DatabaseJanitor(BaseDatabaseJanitor):
         """
         psycopg_mod = _psycopg()
 
-        def connect() -> Connection:
-            return cast(
-                "Connection",
-                psycopg_mod.connect(
-                    dbname=dbname or self.maintenance_dbname,
-                    user=self.user,
-                    password=self.password,
-                    host=self.host,
-                    port=self.port,
-                ),
-            )
+        def connect() -> psycopg.Connection:
+            return cast("psycopg.Connection", psycopg_mod.connect(**self._connect_kwargs(dbname)))
 
         conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError)
         if self.isolation_level is not None:
@@ -297,7 +323,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
             await cur.execute(query)
 
     @staticmethod
-    async def _database_exists(cur: AsyncCursor, dbname: str) -> bool:
+    async def _database_exists(cur: psycopg.AsyncCursor, dbname: str) -> bool:
         await cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
         return await cur.fetchone() is not None
 
@@ -319,13 +345,13 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
             await cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(self.dbname)))
 
     @staticmethod
-    async def _dont_datallowconn(cur: AsyncCursor, dbname: str) -> None:
+    async def _dont_datallowconn(cur: psycopg.AsyncCursor, dbname: str) -> None:
         sql = _psycopg_sql()
 
         await cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
     @staticmethod
-    async def _terminate_connection(cur: AsyncCursor, dbname: str) -> None:
+    async def _terminate_connection(cur: psycopg.AsyncCursor, dbname: str) -> None:
         await cur.execute(
             "SELECT pg_terminate_backend(pg_stat_activity.pid) "
             "FROM pg_stat_activity "
@@ -344,14 +370,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
         """
         _loader = build_loader(load, sql_loader=sql_async)
-        loader_kwargs = {
-            "host": self.host,
-            "port": self.port,
-            "user": self.user,
-            "dbname": self.dbname,
-            "password": self.password,
-            "autocommit": self.autocommit,
-        }
+        loader_kwargs = self._loader_kwargs_for(load, _loader)
         loader_func = getattr(_loader, "func", _loader)
         if inspect.iscoroutinefunction(loader_func):
             result = _loader(**loader_kwargs)
@@ -363,7 +382,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
                 await result
 
     @asynccontextmanager
-    async def cursor(self, dbname: str | None = None) -> AsyncGenerator[AsyncCursor, None]:
+    async def cursor(self, dbname: str | None = None) -> AsyncGenerator[psycopg.AsyncCursor, None]:
         """Return postgresql async cursor.
 
         :param dbname: database to connect to. Defaults to the janitor's
@@ -371,16 +390,10 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
         """
         psycopg_mod = _psycopg()
 
-        async def connect() -> AsyncConnection:
+        async def connect() -> psycopg.AsyncConnection:
             return cast(
-                "AsyncConnection",
-                await psycopg_mod.AsyncConnection.connect(
-                    dbname=dbname or self.maintenance_dbname,
-                    user=self.user,
-                    password=self.password,
-                    host=self.host,
-                    port=self.port,
-                ),
+                "psycopg.AsyncConnection",
+                await psycopg_mod.AsyncConnection.connect(**self._connect_kwargs(dbname)),
             )
 
         conn = await retry_async(
