@@ -51,6 +51,23 @@ def test_cursor_selects_postgres_database(connect_mock: MagicMock) -> None:
         connect_mock.assert_called_once_with(dbname="postgres", user="user", password=None, host="host", port="1234")
 
 
+def test_cursor_uses_replaced_psycopg_module() -> None:
+    """Replacing ``janitor.psycopg`` still reaches the cursor connection call."""
+    janitor = DatabaseJanitor(user="user", host="host", port="1234", dbname="database_name")
+    conn_mock = MagicMock()
+    fake_psycopg = MagicMock()
+    fake_psycopg.connect.return_value = conn_mock
+    fake_psycopg.OperationalError = psycopg.OperationalError
+
+    with patch("pytest_postgresql.janitor.psycopg", fake_psycopg):
+        with janitor.cursor():
+            fake_psycopg.connect.assert_called_once_with(
+                dbname="postgres", user="user", password=None, host="host", port="1234"
+            )
+
+    conn_mock.close.assert_called_once()
+
+
 @pytest.mark.asyncio
 async def test_cursor_selects_postgres_database_async() -> None:
     """Async test that the cursor requests the postgres database."""

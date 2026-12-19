@@ -1,26 +1,45 @@
-"""Database Janitor."""
+"""Database Janitor.
+
+psycopg is imported inside methods. Importing it here would load libpq while
+pytest loads the plugin and abort unrelated runs when libpq is missing.
+"""
+
+from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 
-import psycopg
-import psycopg.sql as sql
 from packaging.version import Version, parse
-from psycopg import AsyncCursor, Connection, Cursor
 
 from pytest_postgresql.loader import build_loader, sql_async
 from pytest_postgresql.retry import retry, retry_async
+
+if TYPE_CHECKING:
+    import psycopg
+    import psycopg.sql as sql
+    from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor
 
 DatabaseJanitorType = TypeVar("DatabaseJanitorType", bound="DatabaseJanitor")
 AsyncDatabaseJanitorType = TypeVar("AsyncDatabaseJanitorType", bound="AsyncDatabaseJanitor")
 DatabaseCreationStrategy = Literal["WAL_LOG", "FILE_COPY"]
 FileCopyMethod = Literal["copy", "clone"]
+
+
+def _psycopg() -> Any:
+    """Return psycopg, honouring replacements of ``janitor.psycopg``."""
+    return importlib.import_module(__name__).psycopg
+
+
+def _psycopg_sql() -> Any:
+    """Return psycopg.sql, honouring replacements of ``janitor.sql``."""
+    return importlib.import_module(__name__).sql
 
 
 class BaseDatabaseJanitor:
@@ -35,7 +54,7 @@ class BaseDatabaseJanitor:
     maintenance_dbname: str
     as_template: bool
     _connection_timeout: int
-    isolation_level: "psycopg.IsolationLevel | None"
+    isolation_level: psycopg.IsolationLevel | None
     autocommit: bool
     version: Version | None
     strategy: DatabaseCreationStrategy | None
@@ -53,7 +72,7 @@ class BaseDatabaseJanitor:
         maintenance_dbname: str = "postgres",
         as_template: bool = False,
         password: str | None = None,
-        isolation_level: "psycopg.IsolationLevel | None" = None,
+        isolation_level: psycopg.IsolationLevel | None = None,
         autocommit: bool = False,
         connection_timeout: int = 60,
         strategy: DatabaseCreationStrategy | None = None,
@@ -119,19 +138,26 @@ class BaseDatabaseJanitor:
 
     def _build_create_database_sql(self) -> sql.Composed:
         """Build the CREATE DATABASE statement for janitor init."""
-        query = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(self.dbname))
+        sql_mod = _psycopg_sql()
+
+        query = sql_mod.SQL("CREATE DATABASE {}").format(sql_mod.Identifier(self.dbname))
         if self.template_dbname:
-            query = query + sql.SQL(" TEMPLATE {}").format(sql.Identifier(self.template_dbname))
+            query = query + sql_mod.SQL(" TEMPLATE {}").format(sql_mod.Identifier(self.template_dbname))
         if self.is_template():
-            query = query + sql.SQL(" IS_TEMPLATE = true")
+            query = query + sql_mod.SQL(" IS_TEMPLATE = true")
         elif self.template_dbname and self.strategy is not None:
-            query = query + sql.SQL(" STRATEGY {}").format(sql.Literal(self.strategy))
-        return query
+            query = query + sql_mod.SQL(" STRATEGY {}").format(sql_mod.Literal(self.strategy))
+        return cast("sql.Composed", query)
 
     def _build_file_copy_method_sql(self) -> sql.Composed | None:
         """Build a session setting for the explicit file-copy methods."""
+        sql_mod = _psycopg_sql()
+
         if self.template_dbname and not self.is_template() and self.copy_method is not None:
-            return sql.SQL("SET file_copy_method = {}").format(sql.Literal(self.copy_method))
+            return cast(
+                "sql.Composed",
+                sql_mod.SQL("SET file_copy_method = {}").format(sql_mod.Literal(self.copy_method)),
+            )
         return None
 
 
@@ -158,6 +184,8 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
     def drop(self) -> None:
         """Drop database in postgresql."""
+        sql = _psycopg_sql()
+
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
         with self.cursor() as cur:
@@ -171,6 +199,8 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
     @staticmethod
     def _dont_datallowconn(cur: Cursor, dbname: str) -> None:
+        sql = _psycopg_sql()
+
         cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
     @staticmethod
@@ -209,17 +239,21 @@ class DatabaseJanitor(BaseDatabaseJanitor):
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
+        psycopg_mod = _psycopg()
 
         def connect() -> Connection:
-            return psycopg.connect(
-                dbname=dbname or self.maintenance_dbname,
-                user=self.user,
-                password=self.password,
-                host=self.host,
-                port=self.port,
+            return cast(
+                "Connection",
+                psycopg_mod.connect(
+                    dbname=dbname or self.maintenance_dbname,
+                    user=self.user,
+                    password=self.password,
+                    host=self.host,
+                    port=self.port,
+                ),
             )
 
-        conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg.OperationalError)
+        conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError)
         if self.isolation_level is not None:
             conn.isolation_level = self.isolation_level
         # We must not run a transaction since we create a database.
@@ -269,6 +303,8 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
     async def drop(self) -> None:
         """Drop database in postgresql."""
+        sql = _psycopg_sql()
+
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
         async with self.cursor() as cur:
@@ -284,6 +320,8 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
     @staticmethod
     async def _dont_datallowconn(cur: AsyncCursor, dbname: str) -> None:
+        sql = _psycopg_sql()
+
         await cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
     @staticmethod
@@ -331,17 +369,23 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
+        psycopg_mod = _psycopg()
 
-        async def connect() -> psycopg.AsyncConnection:
-            return await psycopg.AsyncConnection.connect(
-                dbname=dbname or self.maintenance_dbname,
-                user=self.user,
-                password=self.password,
-                host=self.host,
-                port=self.port,
+        async def connect() -> AsyncConnection:
+            return cast(
+                "AsyncConnection",
+                await psycopg_mod.AsyncConnection.connect(
+                    dbname=dbname or self.maintenance_dbname,
+                    user=self.user,
+                    password=self.password,
+                    host=self.host,
+                    port=self.port,
+                ),
             )
 
-        conn = await retry_async(connect, timeout=self._connection_timeout, possible_exception=psycopg.OperationalError)
+        conn = await retry_async(
+            connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError
+        )
         try:
             if self.isolation_level is not None:
                 await conn.set_isolation_level(self.isolation_level)
@@ -365,3 +409,16 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
     ) -> None:
         """Exit from Async Database Janitor context cleaning after itself."""
         await self.drop()
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve psycopg on first access so patches of ``janitor.psycopg`` keep working.
+
+    The name is not bound at import time. Binding it then would load libpq while
+    pytest loads the plugin.
+    """
+    if name == "psycopg":
+        return importlib.import_module("psycopg")
+    if name == "sql":
+        return importlib.import_module("psycopg.sql")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -15,11 +15,13 @@
 
 # You should have received a copy of the GNU Lesser General Public License
 # along with pytest-postgresql.  If not, see <http://www.gnu.org/licenses/>.
-"""PostgreSQL Noop executor providing connection details for postgres client."""
+"""PostgreSQL Noop executor providing connection details for postgres client.
+
+psycopg is imported when the server version is read, not when this module is imported.
+"""
 
 from typing import Any
 
-import psycopg
 from packaging.version import parse
 
 
@@ -76,6 +78,8 @@ class NoopExecutor:
         if not self._version:
             # could be called before self.dbname will be created,
             # so connect to the maintenance database instead.
+            import psycopg
+
             with psycopg.connect(
                 dbname=self.maintenance_dbname,
                 user=self.user,

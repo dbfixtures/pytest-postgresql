@@ -15,19 +15,29 @@
 
 # You should have received a copy of the GNU Lesser General Public License
 # along with pytest-postgresql.  If not, see <http://www.gnu.org/licenses/>.
-"""Fixture factory for postgresql client."""
+"""Fixture factory for postgresql client.
 
+psycopg is imported when a client fixture runs. Importing it here would load
+libpq while pytest loads the plugin and abort unrelated runs when libpq is missing.
+"""
+
+from __future__ import annotations
+
+import importlib
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
-import psycopg
 import pytest
-from psycopg import AsyncConnection, Connection
 
 from pytest_postgresql._asyncio_compat import mark_postgresql_async_fixture, supports_loop_factories
+from pytest_postgresql._psycopg import require_psycopg
 from pytest_postgresql.config import get_config
 from pytest_postgresql.executors import NoopExecutor, PostgreSQLExecutor
 from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseCreationStrategy, DatabaseJanitor, FileCopyMethod
+
+if TYPE_CHECKING:
+    import psycopg
+    from psycopg import AsyncConnection, Connection
 
 _CREATE_STRATEGY_OPTIONS: dict[str | None, tuple[DatabaseCreationStrategy | None, FileCopyMethod | None]] = {
     None: (None, None),
@@ -57,7 +67,7 @@ def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], As
 
     mark_postgresql_async_fixture(postgresql_async_stub)
     return cast(
-        Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]],
+        "Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]",
         postgresql_async_stub,
     )
 
@@ -65,7 +75,7 @@ def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], As
 def postgresql(
     process_fixture_name: str,
     dbname: str | None = None,
-    isolation_level: "psycopg.IsolationLevel | None" = None,
+    isolation_level: psycopg.IsolationLevel | None = None,
 ) -> Callable[[pytest.FixtureRequest], Iterator[Connection]]:
     """Return connection fixture factory for PostgreSQL.
 
@@ -83,6 +93,10 @@ def postgresql(
         :param request: fixture request object
         :returns: postgresql client
         """
+        require_psycopg()
+        # Look up through the module so replacements of ``client.psycopg`` still apply.
+        psycopg = importlib.import_module(__name__).psycopg
+
         proc_fixture: PostgreSQLExecutor | NoopExecutor = request.getfixturevalue(process_fixture_name)
         config = get_config(request)
 
@@ -129,7 +143,7 @@ def postgresql(
 def postgresql_async(
     process_fixture_name: str,
     dbname: str | None = None,
-    isolation_level: "psycopg.IsolationLevel | None" = None,
+    isolation_level: psycopg.IsolationLevel | None = None,
 ) -> Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]:
     """Return async connection fixture factory for PostgreSQL.
 
@@ -151,6 +165,10 @@ def postgresql_async(
         :param request: fixture request object
         :returns: postgresql async client
         """
+        require_psycopg()
+        # Look up through the module so replacements of ``client.AsyncConnection`` still apply.
+        async_connection_cls = importlib.import_module(__name__).AsyncConnection
+
         proc_fixture: PostgreSQLExecutor | NoopExecutor = request.getfixturevalue(process_fixture_name)
         config = get_config(request)
 
@@ -176,7 +194,7 @@ def postgresql_async(
         if config.drop_test_database:
             await janitor.drop()
         async with janitor:
-            db_connection: AsyncConnection = await AsyncConnection.connect(
+            db_connection: AsyncConnection = await async_connection_cls.connect(
                 dbname=pg_db,
                 user=pg_user,
                 password=pg_password,
@@ -193,6 +211,19 @@ def postgresql_async(
 
     mark_postgresql_async_fixture(postgresql_async_factory)
     return cast(
-        Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]],
+        "Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]]",
         postgresql_async_factory,
     )
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve psycopg names on first access so existing patches keep working.
+
+    The names are not bound at import time. Binding them then would load libpq
+    while pytest loads the plugin.
+    """
+    if name == "psycopg":
+        return importlib.import_module("psycopg")
+    if name in {"AsyncConnection", "Connection"}:
+        return getattr(importlib.import_module("psycopg"), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
