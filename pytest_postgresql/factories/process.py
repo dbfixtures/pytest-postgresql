@@ -40,9 +40,28 @@ logger = logging.getLogger(__name__)
 PortType = port_for.PortType  # mypy requires explicit export
 
 
+def _executor_running_state(postgresql_executor: PostgreSQLExecutor) -> bool | None:
+    """Return whether PostgreSQL is running, or None if the status check cannot run."""
+    try:
+        running = postgresql_executor.running()
+    except OSError:
+        logger.exception(
+            "Could not determine whether PostgreSQL is still running (datadir %s)",
+            postgresql_executor.datadir,
+        )
+        return None
+    logger.debug("PostgreSQL running() for datadir %s is %s", postgresql_executor.datadir, running)
+    return running
+
+
+def _executor_stopped(postgresql_executor: PostgreSQLExecutor) -> bool:
+    """Return True only when PostgreSQL is known to have stopped."""
+    return _executor_running_state(postgresql_executor) is False
+
+
 def _drop_template_if_running(postgresql_executor: PostgreSQLExecutor, janitor: DatabaseJanitor) -> None:
     """Drop the template database when the postmaster is still running."""
-    if not postgresql_executor.running():
+    if _executor_stopped(postgresql_executor):
         logger.warning(
             "Skipping template database drop because PostgreSQL is not running (datadir %s)",
             postgresql_executor.datadir,
@@ -51,7 +70,7 @@ def _drop_template_if_running(postgresql_executor: PostgreSQLExecutor, janitor: 
     try:
         janitor.drop()
     except TimeoutError:
-        if postgresql_executor.running():
+        if not _executor_stopped(postgresql_executor):
             raise
         logger.warning(
             "Skipping template database drop because PostgreSQL exited during teardown (datadir %s)",
@@ -151,17 +170,19 @@ def _cleanup_executor_resources(
     try:
         stop_error = _stop_executor_best_effort(postgresql_executor)
     finally:
-        still_running = postgresql_executor is not None and postgresql_executor.running()
+        still_running = postgresql_executor is not None and not _executor_stopped(postgresql_executor)
         if postgresql_executor is not None:
             _clean_executor_directory(postgresql_executor)
-            still_running = postgresql_executor.running()
+            still_running = not _executor_stopped(postgresql_executor)
             if still_running:
-                logger.warning("Keeping PostgreSQL log and port reservation because the postmaster is still running")
+                logger.warning(
+                    "Keeping PostgreSQL log and port reservation because the postmaster status is running or unknown"
+                )
             else:
                 _remove_executor_logfile(postgresql_executor)
         if not still_running:
             _unlink_port_sentinel(port_filename_path)
-    if stop_error is not None and postgresql_executor is not None and postgresql_executor.running():
+    if stop_error is not None and postgresql_executor is not None and not _executor_stopped(postgresql_executor):
         raise stop_error
 
 

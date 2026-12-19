@@ -21,8 +21,6 @@ import importlib
 import logging
 import os
 import platform
-import shutil
-import subprocess
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -81,40 +79,20 @@ def _user_service_file() -> Path | None:
     return Path.home() / ".pg_service.conf"
 
 
-def _pg_config_sysconfdir() -> Path | None:
-    """Return libpq's compiled system configuration directory when pg_config is available."""
-    pg_config = shutil.which("pg_config")
-    if pg_config is None:
-        logger.debug("pg_config is not on PATH; default PostgreSQL system service directory is unknown")
-        return None
-    try:
-        result = subprocess.run(
-            [pg_config, "--sysconfdir"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        logger.debug("Could not read the PostgreSQL system configuration directory from pg_config", exc_info=True)
-        return None
-    sysconf = result.stdout.strip()
-    if result.returncode != 0 or not sysconf:
-        logger.debug("pg_config --sysconfdir failed with status %s", result.returncode)
-        return None
-    logger.debug("Resolved PostgreSQL system configuration directory %s", sysconf)
-    return Path(sysconf)
-
-
 def _system_service_file() -> Path | None:
-    """Return the system pg_service.conf path, honouring PGSYSCONFDIR when set."""
+    """Return the system pg_service.conf path when PGSYSCONFDIR is set.
+
+    The compiled libpq system directory is not taken from PATH ``pg_config``,
+    because that binary can belong to a different PostgreSQL installation than
+    the loaded libpq. When the directory is unknown, PGSERVICE address
+    selection is left to libpq.
+    """
     sysconf = os.environ.get("PGSYSCONFDIR")
     if sysconf:
+        logger.debug("Using PGSYSCONFDIR %s for the PostgreSQL system service file", sysconf)
         return Path(sysconf) / "pg_service.conf"
-    default_sysconf = _pg_config_sysconfdir()
-    if default_sysconf is None:
-        return None
-    return default_sysconf / "pg_service.conf"
+    logger.debug("PGSYSCONFDIR is unset; leaving default system service lookup to libpq")
+    return None
 
 
 def _service_file_candidates() -> list[Path]:
@@ -175,7 +153,7 @@ def _first_service_hostaddr(
     if key.strip() != "hostaddr":
         return hostaddr_seen, hostaddr
     stripped = value.strip()
-    return True, stripped or None
+    return True, stripped
 
 
 def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[bool, str | None]:
@@ -190,8 +168,8 @@ def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[boo
         logger.debug("Could not read PostgreSQL service file %s", candidate, exc_info=True)
         return False, None
     found, hostaddr = _scan_service_lines(lines, service_name)
-    if found and hostaddr:
-        logger.debug("Read hostaddr %s from PostgreSQL service %s in %s", hostaddr, service_name, candidate)
+    if found and hostaddr is not None:
+        logger.debug("Read hostaddr %r from PostgreSQL service %s in %s", hostaddr, service_name, candidate)
     elif found:
         logger.debug("PostgreSQL service %s in %s has no hostaddr", service_name, candidate)
     return found, hostaddr
@@ -222,9 +200,12 @@ def _service_lookup() -> tuple[bool, str | None]:
 def _captured_hostaddr() -> str | None:
     """Return the hostaddr fixture-owned connections must keep using."""
     service_found, service_hostaddr = _service_lookup()
-    if service_hostaddr:
-        logger.debug("Captured PGSERVICE hostaddr %s for noproc connections", service_hostaddr)
+    if service_hostaddr is not None:
+        logger.debug("Captured PGSERVICE hostaddr %r for noproc connections", service_hostaddr)
         return service_hostaddr
+    if os.environ.get("PGSERVICE") and not service_found:
+        logger.debug("PGSERVICE is set but the service file could not be resolved; leaving address selection to libpq")
+        return None
     env_hostaddr = os.environ.get("PGHOSTADDR")
     if env_hostaddr:
         logger.debug("Captured PGHOSTADDR %s for noproc connections", env_hostaddr)
@@ -232,9 +213,6 @@ def _captured_hostaddr() -> str | None:
     if service_found:
         logger.debug("PGSERVICE has no hostaddr; freezing an empty hostaddr")
         return ""
-    if os.environ.get("PGSERVICE"):
-        logger.debug("PGSERVICE is set but the service file could not be resolved; leaving address selection to libpq")
-        return None
     logger.debug("No PGHOSTADDR was set after noproc setup; freezing an empty hostaddr")
     return ""
 
@@ -303,9 +281,13 @@ def _postgres_available(
     """Return whether the session server can still accept a janitor connection."""
     running = getattr(executor, "running", None)
     if callable(running):
-        available = bool(running())
-        logger.debug("PostgreSQL executor running() probe result is %s", available)
-        return available
+        try:
+            available = bool(running())
+        except OSError:
+            logger.exception("PostgreSQL executor running() probe failed; falling back to libpq")
+        else:
+            logger.debug("PostgreSQL executor running() probe result is %s", available)
+            return available
     return _libpq_available(
         host=host,
         port=port,

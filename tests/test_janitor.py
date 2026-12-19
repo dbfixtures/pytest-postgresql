@@ -1,6 +1,7 @@
 """Database Janitor tests."""
 
 import sys
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -310,6 +311,65 @@ def test_janitor_partial_sql_load_passes_hostaddr(connect_mock: MagicMock, tmp_p
         autocommit=False,
         hostaddr="127.0.0.1",
     )
+
+
+def test_janitor_load_accepts_unhashable_callable() -> None:
+    """Custom callable loaders do not need to be hashable when hostaddr is set."""
+
+    @dataclass
+    class Loader:
+        kwargs: dict[str, object] | None = None
+
+        def __call__(self, **kwargs: object) -> None:
+            self.kwargs = dict(kwargs)
+
+    loader = Loader()
+    janitor = DatabaseJanitor(
+        host="host",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    janitor.load(loader)
+    assert loader.kwargs == {
+        "host": "host",
+        "port": "1234",
+        "user": "user",
+        "dbname": "database_name",
+        "password": None,
+        "autocommit": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_load_accepts_unhashable_callable() -> None:
+    """Async custom callable loaders do not need to be hashable when hostaddr is set."""
+
+    @dataclass
+    class Loader:
+        kwargs: dict[str, object] | None = None
+
+        def __call__(self, **kwargs: object) -> None:
+            self.kwargs = dict(kwargs)
+
+    loader = Loader()
+    janitor = AsyncDatabaseJanitor(
+        host="host",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    await janitor.load(loader)
+    assert loader.kwargs == {
+        "host": "host",
+        "port": "1234",
+        "user": "user",
+        "dbname": "database_name",
+        "password": None,
+        "autocommit": False,
+    }
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")
