@@ -262,6 +262,92 @@ async def test_postgresql_async_client_closes_on_pre_yield_failure() -> None:
     conn_mock.close.assert_awaited_once()
 
 
+def test_postgresql_client_uses_replaced_psycopg_module() -> None:
+    """Replacing ``client.psycopg`` still reaches the sync fixture connection call."""
+    fixture_func = postgresql("postgresql_proc")
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+
+    conn_mock = MagicMock()
+    fake_psycopg = MagicMock()
+    fake_psycopg.connect.return_value = conn_mock
+
+    proc_mock = MagicMock()
+    proc_mock.host = "127.0.0.1"
+    proc_mock.port = 5432
+    proc_mock.user = "postgres"
+    proc_mock.password = None
+    proc_mock.options = ""
+    proc_mock.dbname = "tests"
+    proc_mock.create_strategy = None
+    proc_mock.template_dbname = "tests_tmpl"
+    proc_mock.maintenance_dbname = "postgres"
+
+    request_mock = MagicMock()
+    request_mock.getfixturevalue.return_value = proc_mock
+
+    janitor_mock = MagicMock()
+    janitor_mock.__enter__ = MagicMock(return_value=janitor_mock)
+    janitor_mock.__exit__ = MagicMock(return_value=False)
+
+    with (
+        patch("pytest_postgresql.factories.client.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.client.DatabaseJanitor", return_value=janitor_mock),
+        patch("pytest_postgresql.factories.client.psycopg", fake_psycopg),
+    ):
+        get_config_mock.return_value = MagicMock(drop_test_database=False)
+        generator = raw_func(request_mock)
+        assert next(generator) is conn_mock
+        with pytest.raises(StopIteration):
+            next(generator)
+
+    fake_psycopg.connect.assert_called_once()
+    conn_mock.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_postgresql_async_client_uses_replaced_async_connection() -> None:
+    """Replacing ``client.AsyncConnection`` still reaches the async fixture connection call."""
+    fixture_func = postgresql_async("postgresql_proc")
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+
+    conn_mock = MagicMock()
+    conn_mock.close = AsyncMock()
+    fake_async_connection = MagicMock()
+    fake_async_connection.connect = AsyncMock(return_value=conn_mock)
+
+    proc_mock = MagicMock()
+    proc_mock.host = "127.0.0.1"
+    proc_mock.port = 5432
+    proc_mock.user = "postgres"
+    proc_mock.password = None
+    proc_mock.options = ""
+    proc_mock.dbname = "tests"
+    proc_mock.create_strategy = None
+    proc_mock.template_dbname = "tests_tmpl"
+    proc_mock.maintenance_dbname = "postgres"
+
+    request_mock = MagicMock()
+    request_mock.getfixturevalue.return_value = proc_mock
+
+    janitor_mock = MagicMock()
+    janitor_mock.__aenter__ = AsyncMock(return_value=janitor_mock)
+    janitor_mock.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch("pytest_postgresql.factories.client.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.client.AsyncDatabaseJanitor", return_value=janitor_mock),
+        patch("pytest_postgresql.factories.client.AsyncConnection", fake_async_connection),
+    ):
+        get_config_mock.return_value = MagicMock(drop_test_database=False)
+        generator = raw_func(request_mock)
+        assert await generator.__anext__() is conn_mock
+        with pytest.raises(StopAsyncIteration):
+            await generator.__anext__()
+
+    fake_async_connection.connect.assert_awaited_once()
+    conn_mock.close.assert_awaited_once()
+
+
 @pytest.mark.xdist_group(name="executor_no_xdist_guard")
 @pytest.mark.parametrize("locale", ["en_US.UTF-8", "de_DE.UTF-8", "nl_NO.UTF-8"])
 def test_executor_init_with_password(

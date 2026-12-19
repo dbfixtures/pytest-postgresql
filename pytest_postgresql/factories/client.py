@@ -94,7 +94,8 @@ def postgresql(
         :returns: postgresql client
         """
         require_psycopg()
-        import psycopg
+        # Look up through the module so replacements of ``client.psycopg`` still apply.
+        psycopg = importlib.import_module(__name__).psycopg
 
         proc_fixture: PostgreSQLExecutor | NoopExecutor = request.getfixturevalue(process_fixture_name)
         config = get_config(request)
@@ -165,7 +166,8 @@ def postgresql_async(
         :returns: postgresql async client
         """
         require_psycopg()
-        from psycopg import AsyncConnection
+        # Look up through the module so replacements of ``client.AsyncConnection`` still apply.
+        async_connection_cls = importlib.import_module(__name__).AsyncConnection
 
         proc_fixture: PostgreSQLExecutor | NoopExecutor = request.getfixturevalue(process_fixture_name)
         config = get_config(request)
@@ -192,7 +194,7 @@ def postgresql_async(
         if config.drop_test_database:
             await janitor.drop()
         async with janitor:
-            db_connection: AsyncConnection = await AsyncConnection.connect(
+            db_connection: AsyncConnection = await async_connection_cls.connect(
                 dbname=pg_db,
                 user=pg_user,
                 password=pg_password,

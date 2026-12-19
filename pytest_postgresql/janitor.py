@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 
 from packaging.version import Version, parse
 
@@ -24,12 +24,22 @@ from pytest_postgresql.retry import retry, retry_async
 if TYPE_CHECKING:
     import psycopg
     import psycopg.sql as sql
-    from psycopg import AsyncCursor, Connection, Cursor
+    from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor
 
 DatabaseJanitorType = TypeVar("DatabaseJanitorType", bound="DatabaseJanitor")
 AsyncDatabaseJanitorType = TypeVar("AsyncDatabaseJanitorType", bound="AsyncDatabaseJanitor")
 DatabaseCreationStrategy = Literal["WAL_LOG", "FILE_COPY"]
 FileCopyMethod = Literal["copy", "clone"]
+
+
+def _psycopg() -> Any:
+    """Return psycopg, honouring replacements of ``janitor.psycopg``."""
+    return importlib.import_module(__name__).psycopg
+
+
+def _psycopg_sql() -> Any:
+    """Return psycopg.sql, honouring replacements of ``janitor.sql``."""
+    return importlib.import_module(__name__).sql
 
 
 class BaseDatabaseJanitor:
@@ -128,23 +138,26 @@ class BaseDatabaseJanitor:
 
     def _build_create_database_sql(self) -> sql.Composed:
         """Build the CREATE DATABASE statement for janitor init."""
-        import psycopg.sql as sql
+        sql_mod = _psycopg_sql()
 
-        query = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(self.dbname))
+        query = sql_mod.SQL("CREATE DATABASE {}").format(sql_mod.Identifier(self.dbname))
         if self.template_dbname:
-            query = query + sql.SQL(" TEMPLATE {}").format(sql.Identifier(self.template_dbname))
+            query = query + sql_mod.SQL(" TEMPLATE {}").format(sql_mod.Identifier(self.template_dbname))
         if self.is_template():
-            query = query + sql.SQL(" IS_TEMPLATE = true")
+            query = query + sql_mod.SQL(" IS_TEMPLATE = true")
         elif self.template_dbname and self.strategy is not None:
-            query = query + sql.SQL(" STRATEGY {}").format(sql.Literal(self.strategy))
-        return query
+            query = query + sql_mod.SQL(" STRATEGY {}").format(sql_mod.Literal(self.strategy))
+        return cast("sql.Composed", query)
 
     def _build_file_copy_method_sql(self) -> sql.Composed | None:
         """Build a session setting for the explicit file-copy methods."""
-        import psycopg.sql as sql
+        sql_mod = _psycopg_sql()
 
         if self.template_dbname and not self.is_template() and self.copy_method is not None:
-            return sql.SQL("SET file_copy_method = {}").format(sql.Literal(self.copy_method))
+            return cast(
+                "sql.Composed",
+                sql_mod.SQL("SET file_copy_method = {}").format(sql_mod.Literal(self.copy_method)),
+            )
         return None
 
 
@@ -171,7 +184,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
     def drop(self) -> None:
         """Drop database in postgresql."""
-        import psycopg.sql as sql
+        sql = _psycopg_sql()
 
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
@@ -186,7 +199,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
     @staticmethod
     def _dont_datallowconn(cur: Cursor, dbname: str) -> None:
-        import psycopg.sql as sql
+        sql = _psycopg_sql()
 
         cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
@@ -226,18 +239,21 @@ class DatabaseJanitor(BaseDatabaseJanitor):
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
-        import psycopg
+        psycopg_mod = _psycopg()
 
         def connect() -> Connection:
-            return psycopg.connect(
-                dbname=dbname or self.maintenance_dbname,
-                user=self.user,
-                password=self.password,
-                host=self.host,
-                port=self.port,
+            return cast(
+                "Connection",
+                psycopg_mod.connect(
+                    dbname=dbname or self.maintenance_dbname,
+                    user=self.user,
+                    password=self.password,
+                    host=self.host,
+                    port=self.port,
+                ),
             )
 
-        conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg.OperationalError)
+        conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError)
         if self.isolation_level is not None:
             conn.isolation_level = self.isolation_level
         # We must not run a transaction since we create a database.
@@ -287,7 +303,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
     async def drop(self) -> None:
         """Drop database in postgresql."""
-        import psycopg.sql as sql
+        sql = _psycopg_sql()
 
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
@@ -304,7 +320,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
     @staticmethod
     async def _dont_datallowconn(cur: AsyncCursor, dbname: str) -> None:
-        import psycopg.sql as sql
+        sql = _psycopg_sql()
 
         await cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
@@ -353,18 +369,23 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
-        import psycopg
+        psycopg_mod = _psycopg()
 
-        async def connect() -> psycopg.AsyncConnection:
-            return await psycopg.AsyncConnection.connect(
-                dbname=dbname or self.maintenance_dbname,
-                user=self.user,
-                password=self.password,
-                host=self.host,
-                port=self.port,
+        async def connect() -> AsyncConnection:
+            return cast(
+                "AsyncConnection",
+                await psycopg_mod.AsyncConnection.connect(
+                    dbname=dbname or self.maintenance_dbname,
+                    user=self.user,
+                    password=self.password,
+                    host=self.host,
+                    port=self.port,
+                ),
             )
 
-        conn = await retry_async(connect, timeout=self._connection_timeout, possible_exception=psycopg.OperationalError)
+        conn = await retry_async(
+            connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError
+        )
         try:
             if self.isolation_level is not None:
                 await conn.set_isolation_level(self.isolation_level)
