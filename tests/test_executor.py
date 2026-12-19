@@ -1976,6 +1976,49 @@ def test_postgresql_noproc_leaves_unresolved_pgservice_to_libpq(
     assert "hostaddr" not in fake_psycopg.connect.call_args.kwargs
 
 
+def test_postgresql_noproc_probes_unresolved_pgservice_when_depended_server_stops(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unresolved PGSERVICE still drops the template after the depended-on server stops."""
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._user_service_file", lambda: tmp_path / "missing.conf")
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    fixture_func = postgresql_noproc(depends_on="postgresql_proc")
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+
+    proc_mock = MagicMock()
+    proc_mock.running.return_value = False
+    proc_mock.host = "127.0.0.1"
+    proc_mock.port = 5432
+    proc_mock.user = "postgres"
+    proc_mock.password = None
+    proc_mock.options = ""
+    proc_mock.maintenance_dbname = "postgres"
+    proc_mock.template_dbname = "tests_tmpl"
+
+    request_mock = MagicMock()
+    request_mock.getfixturevalue.return_value = proc_mock
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock) as janitor_cls,
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="127.0.0.1", port=5432)
+        generator = raw_func(request_mock)
+        next(generator)
+        next(generator, None)
+
+    assert janitor_cls.call_args.kwargs["hostaddr"] is None
+    janitor_mock.drop.assert_called_once()
+    assert "hostaddr" not in fake_psycopg.connect.call_args.kwargs
+    proc_mock.running.assert_not_called()
+
+
 def test_user_service_file_lookup_matches_libpq(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2239,18 +2282,9 @@ def test_postgresql_noproc_loads_template_and_honours_drop_and_autocommit(
 ) -> None:
     """Noproc setup drops an old template, applies load_autocommit, and loads seed data."""
     _patch_libpq_probe(monkeypatch, available=True)
-    loaded: list[str] = []
 
-    def _load_marker(
-        *,
-        host: str,
-        port: int,
-        user: str,
-        dbname: str,
-        password: str | None,
-        autocommit: bool,
-    ) -> None:
-        loaded.append(f"{host}:{port}:{user}:{dbname}:{password}:{autocommit}")
+    def _load_marker() -> None:
+        """Stand-in loader used to check fixture load ordering."""
 
     fixture_func = postgresql_noproc(
         host="127.0.0.1",
@@ -2270,14 +2304,6 @@ def test_postgresql_noproc_loads_template_and_honours_drop_and_autocommit(
     def _record_load(loader: object, **_kwargs: object) -> None:
         events.append("load")
         assert loader is _load_marker
-        _load_marker(
-            host="127.0.0.1",
-            port=5432,
-            user="postgres",
-            dbname="tests_tmpl",
-            password=None,
-            autocommit=True,
-        )
 
     janitor_mock.load.side_effect = _record_load
     with (
@@ -2295,7 +2321,6 @@ def test_postgresql_noproc_loads_template_and_honours_drop_and_autocommit(
     janitor_cls.assert_called_once()
     assert janitor_cls.call_args.kwargs["autocommit"] is True
     janitor_mock.load.assert_called_once_with(_load_marker)
-    assert loaded == ["127.0.0.1:5432:postgres:tests_tmpl:None:True"]
     assert events == ["drop", "init", "load", "drop"]
 
 
@@ -2415,6 +2440,48 @@ def test_postgres_available_uses_running_and_libpq_checks(monkeypatch: pytest.Mo
     fallback = _patch_libpq_probe(monkeypatch, available=True)
     assert _postgres_available("127.0.0.1", 5432, failing) is True
     fallback.connect.assert_called_once()
+
+
+def test_postgresql_noproc_retries_when_running_check_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed running() check retries the libpq probe instead of treating the server as stopped."""
+    fake_psycopg = MagicMock()
+    fake_psycopg.Error = psycopg.Error
+    fake_psycopg.connect.side_effect = [
+        psycopg.OperationalError("connection timeout expired"),
+        _ProbeConnection(),
+    ]
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._psycopg", lambda: fake_psycopg)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.time.sleep", lambda _seconds: None)
+
+    fixture_func = postgresql_noproc(depends_on="postgresql_proc")
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    proc_mock = MagicMock()
+    proc_mock.running.side_effect = FileNotFoundError("pg_ctl")
+    proc_mock.host = "127.0.0.1"
+    proc_mock.port = 5432
+    proc_mock.user = "postgres"
+    proc_mock.password = None
+    proc_mock.options = ""
+    proc_mock.maintenance_dbname = "postgres"
+    proc_mock.template_dbname = "tests_tmpl"
+    request_mock = MagicMock()
+    request_mock.getfixturevalue.return_value = proc_mock
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="127.0.0.1", port=5432)
+        generator = raw_func(request_mock)
+        next(generator)
+        next(generator, None)
+
+    janitor_mock.drop.assert_called_once()
+    assert fake_psycopg.connect.call_count == 2
 
 
 def test_postgres_available_is_false_for_a_closed_port() -> None:

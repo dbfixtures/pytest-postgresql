@@ -10,12 +10,13 @@ import typing
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 
+import psycopg
 import pytest
 
 import pytest_postgresql._psycopg as psycopg_support
 from pytest_postgresql._psycopg import LazyAttr, LazyModule, require_psycopg
 from pytest_postgresql.factories import client as client_module
-from pytest_postgresql.factories.client import postgresql
+from pytest_postgresql.factories.client import postgresql, postgresql_async
 from pytest_postgresql.janitor import DatabaseJanitor
 
 _LIBPQ_ERROR = "no pq wrapper available: libpq library not found"
@@ -111,7 +112,6 @@ def test_require_psycopg_raises_with_install_guidance(monkeypatch: pytest.Monkey
 def test_lazy_psycopg_attributes_match_the_real_module() -> None:
     """Patch targets such as ``janitor.psycopg`` resolve to the real module on use."""
     _skip_unless_psycopg_imports()
-    import psycopg
 
     factory_return = Callable[[pytest.FixtureRequest], Iterator[psycopg.Connection]]
     assert typing.get_type_hints(postgresql)["return"] == factory_return
@@ -129,6 +129,14 @@ def test_lazy_psycopg_attributes_match_the_real_module() -> None:
     assert LazyModule("psycopg").connect is psycopg.connect
     assert LazyAttr("psycopg", "Connection").resolve() is psycopg.Connection
     assert LazyAttr("psycopg", "Connection").__name__ == "Connection"
+
+
+def test_async_stub_annotations_resolve_driver_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The missing-asyncio stub keeps a resolvable async connection return type."""
+    _skip_unless_psycopg_imports()
+    monkeypatch.setattr(client_module, "pytest_asyncio", None)
+    async_inner = postgresql_async("postgresql_proc")
+    assert typing.get_type_hints(async_inner)["return"].__args__[0] is psycopg.AsyncConnection
 
 
 def test_get_type_hints_resolve_driver_types_before_cache_population(tmp_path: Path) -> None:

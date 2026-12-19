@@ -308,6 +308,20 @@ def _probe_kwargs(noop_exec: NoopExecutor, hostaddr: str | None) -> dict[str, An
     }
 
 
+def _executor_reported_stopped(executor: object | None) -> bool:
+    """Return True only when ``running()`` reported a stop without raising."""
+    running = getattr(executor, "running", None)
+    if not callable(running):
+        return False
+    try:
+        stopped = running() is False
+    except OSError:
+        logger.exception("PostgreSQL executor running() probe failed; teardown will retry the availability check")
+        return False
+    logger.debug("PostgreSQL executor reported stopped=%s during cleanup", stopped)
+    return stopped
+
+
 def _available_for_cleanup(
     noop_exec: NoopExecutor,
     executor: object | None,
@@ -317,12 +331,11 @@ def _available_for_cleanup(
     probe_kwargs = _probe_kwargs(noop_exec, hostaddr)
     if _postgres_available(str(noop_exec.host), noop_exec.port, executor, **probe_kwargs):
         return True
-    running = getattr(executor, "running", None)
-    if callable(running):
+    if _executor_reported_stopped(executor):
         return False
     for attempt in range(2, _STANDALONE_PROBE_ATTEMPTS + 1):
         logger.debug(
-            "Retrying standalone PostgreSQL availability probe %s/%s for %s:%s",
+            "Retrying PostgreSQL availability probe %s/%s for %s:%s",
             attempt,
             _STANDALONE_PROBE_ATTEMPTS,
             noop_exec.host,
@@ -352,8 +365,12 @@ def _teardown_executor(
     """Choose the executor used to decide whether template cleanup can run."""
     if not depends_on or base is None:
         return noop_exec
-    if hostaddr:
-        logger.debug("Captured hostaddr is set; probing the effective address instead of the depended-on executor")
+    unresolved_service = hostaddr is None and bool(os.environ.get("PGSERVICE"))
+    if hostaddr or unresolved_service:
+        logger.debug(
+            "Captured hostaddr is %r; probing the effective address instead of the depended-on executor",
+            hostaddr,
+        )
         return None
     if _same_endpoint(base, str(noop_exec.host), noop_exec.port):
         logger.debug("Using depended-on executor %s:%s for teardown checks", noop_exec.host, noop_exec.port)
