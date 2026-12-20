@@ -2984,6 +2984,8 @@ def test_postgres_available_treats_server_errors_as_reachable(monkeypatch: pytes
     assert _server_unreachable(psycopg.OperationalError("connection timeout expired")) is False
     assert _server_unreachable(psycopg.OperationalError("timeout expired")) is False
     assert _server_unreachable(psycopg.OperationalError("failed to resolve host 'missing.invalid'")) is True
+    assert _server_unreachable(psycopg.OperationalError("No route to host")) is True
+    assert _server_unreachable(psycopg.OperationalError("connection to server failed: No route to host")) is True
     mixed_error = psycopg.OperationalError(
         "connection refused\n"
         "Multiple connection attempts failed. All failures were:\n"
@@ -3002,6 +3004,29 @@ def test_postgres_available_treats_server_errors_as_reachable(monkeypatch: pytes
     fake_psycopg.connect.side_effect = mixed_timeout_error
     assert _postgres_available("127.0.0.1,127.0.0.2", 5432) is True
     assert _postgres_confirmed_reachable("127.0.0.1,127.0.0.2", 5432) is False
+
+
+def test_postgres_probe_classifies_transport_and_unknown_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Transport failures are unreachable or unconfirmed; only server answers confirm reachability."""
+    fake_psycopg = MagicMock()
+    fake_psycopg.Error = psycopg.Error
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._psycopg", lambda: fake_psycopg)
+
+    fake_psycopg.connect.side_effect = psycopg.OperationalError("No route to host")
+    assert _postgres_available("127.0.0.1", 5432) is False
+    assert _postgres_confirmed_reachable("127.0.0.1", 5432) is False
+
+    fake_psycopg.connect.side_effect = psycopg.OperationalError("Connection timed out")
+    assert _postgres_available("127.0.0.1", 5432) is True
+    assert _postgres_confirmed_reachable("127.0.0.1", 5432) is False
+
+    fake_psycopg.connect.side_effect = psycopg.OperationalError("something unexpected happened")
+    assert _postgres_available("127.0.0.1", 5432) is True
+    assert _postgres_confirmed_reachable("127.0.0.1", 5432) is False
+
+    fake_psycopg.connect.side_effect = psycopg.OperationalError('password authentication failed for user "postgres"')
+    assert _postgres_available("127.0.0.1", 5432) is True
+    assert _postgres_confirmed_reachable("127.0.0.1", 5432) is True
 
 
 def test_postgres_available_honours_pgservice(monkeypatch: pytest.MonkeyPatch) -> None:

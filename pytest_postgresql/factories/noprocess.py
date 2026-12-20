@@ -51,6 +51,7 @@ _MAX_PATH = 260
 _TIMEOUT_MARKERS = (
     "connection timeout expired",
     "timeout expired",
+    "connection timed out",
 )
 _MULTI_ATTEMPT_HEADER = "multiple connection attempts failed. all failures were:"
 _UNREACHABLE_MARKERS = (
@@ -62,6 +63,19 @@ _UNREACHABLE_MARKERS = (
     "no such file or directory",
     "network is unreachable",
     "network is down",
+    "no route to host",
+    "host is down",
+    "host not found",
+)
+_ANSWERED_MARKERS = (
+    "password authentication failed",
+    "no pg_hba.conf entry",
+    "fatal:",
+    "does not exist",
+    "the database system is",
+    "too many connections",
+    "remaining connection slots",
+    "server closed the connection unexpectedly",
 )
 
 
@@ -364,12 +378,18 @@ def _attempt_unreachable(message: str) -> bool:
         logger.debug("Connection attempt timed out; treating the result as unconfirmed")
         return False
     lowered = message.lower()
-    return any(marker in lowered for marker in _UNREACHABLE_MARKERS)
+    unreachable = any(marker in lowered for marker in _UNREACHABLE_MARKERS)
+    logger.debug("Connection attempt unreachable=%s: %s", unreachable, message)
+    return unreachable
 
 
 def _attempt_answered(message: str) -> bool:
     """Return whether one connection attempt received a PostgreSQL response."""
-    answered = not _attempt_timed_out(message) and not _attempt_unreachable(message)
+    if _attempt_timed_out(message) or _attempt_unreachable(message):
+        logger.debug("Connection attempt answered=False: %s", message)
+        return False
+    lowered = message.lower()
+    answered = any(marker in lowered for marker in _ANSWERED_MARKERS)
     logger.debug("Connection attempt answered=%s: %s", answered, message)
     return answered
 
