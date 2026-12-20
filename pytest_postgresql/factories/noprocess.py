@@ -39,8 +39,9 @@ logger = logging.getLogger(__name__)
 _STANDALONE_PROBE_ATTEMPTS = 3
 _STANDALONE_PROBE_DELAY_SECONDS = 1.0
 _PROBE_CONNECT_TIMEOUT = 2
+_TIMEOUT_MARKER = "connection timeout expired"
+_MULTI_ATTEMPT_HEADER = "multiple connection attempts failed. all failures were:"
 _UNREACHABLE_MARKERS = (
-    "connection timeout expired",
     "failed to resolve host",
     "could not translate host name",
     "name or service not known",
@@ -239,15 +240,119 @@ def _captured_hostaddr() -> str | None:
     return ""
 
 
+def _probe_attempt_messages(exc: BaseException) -> list[str]:
+    """Return one message per libpq connection attempt."""
+    message = str(exc)
+    header_at = message.lower().find(_MULTI_ATTEMPT_HEADER)
+    if header_at < 0:
+        return [message]
+    attempts: list[str] = []
+    for raw_line in message[header_at + len(_MULTI_ATTEMPT_HEADER) :].splitlines():
+        line = raw_line.strip()
+        if line.startswith("- "):
+            attempts.append(line[2:])
+    logger.debug("Parsed %s libpq connection attempts from probe error", len(attempts))
+    return attempts or [message]
+
+
+def _attempt_timed_out(message: str) -> bool:
+    """Return whether one connection attempt ended with a client timeout."""
+    return _TIMEOUT_MARKER in message.lower()
+
+
+def _attempt_unreachable(message: str) -> bool:
+    """Return whether one connection attempt never reached PostgreSQL."""
+    if _attempt_timed_out(message):
+        logger.debug("Connection attempt timed out; treating the result as unconfirmed")
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _UNREACHABLE_MARKERS)
+
+
 def _server_unreachable(exc: BaseException) -> bool:
-    """Return whether a libpq error means the server never answered."""
+    """Return whether every libpq attempt failed to reach PostgreSQL."""
     if getattr(exc, "sqlstate", None):
         logger.debug("libpq probe reached PostgreSQL with sqlstate %s", getattr(exc, "sqlstate", None))
         return False
-    message = str(exc).lower()
-    unreachable = any(marker in message for marker in _UNREACHABLE_MARKERS)
+    attempts = _probe_attempt_messages(exc)
+    unreachable = bool(attempts) and all(_attempt_unreachable(attempt) for attempt in attempts)
     logger.debug("libpq probe error classified unreachable=%s: %s", unreachable, exc)
     return unreachable
+
+
+def _probe_timed_out(exc: BaseException) -> bool:
+    """Return whether every libpq attempt ended with a client timeout."""
+    attempts = _probe_attempt_messages(exc)
+    timed_out = bool(attempts) and all(_attempt_timed_out(attempt) for attempt in attempts)
+    logger.debug("libpq probe error classified timed_out=%s: %s", timed_out, exc)
+    return timed_out
+
+
+def _libpq_connect_kwargs(
+    *,
+    host: str,
+    port: str | int,
+    user: str,
+    password: str | None,
+    dbname: str,
+    hostaddr: str | None,
+) -> dict[str, Any]:
+    """Return the short libpq probe connection parameters."""
+    connect_kwargs: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": password,
+        "dbname": dbname,
+        "connect_timeout": _PROBE_CONNECT_TIMEOUT,
+    }
+    if hostaddr is not None:
+        connect_kwargs["hostaddr"] = hostaddr
+    return connect_kwargs
+
+
+def _libpq_probe_outcome(
+    *,
+    host: str,
+    port: str | int,
+    user: str,
+    password: str | None,
+    dbname: str,
+    hostaddr: str | None,
+) -> str:
+    """Classify a short libpq probe as reachable, unreachable, or unconfirmed."""
+    psycopg_mod = _psycopg()
+    logger.debug(
+        "Probing PostgreSQL with libpq host=%s port=%s hostaddr=%s dbname=%s user=%s",
+        host,
+        port,
+        hostaddr,
+        dbname,
+        user,
+    )
+    try:
+        conn = psycopg_mod.connect(
+            **_libpq_connect_kwargs(
+                host=host,
+                port=port,
+                user=user,
+                password=password,
+                dbname=dbname,
+                hostaddr=hostaddr,
+            )
+        )
+    except psycopg_mod.Error as exc:
+        if getattr(exc, "sqlstate", None) or not (_server_unreachable(exc) or _probe_timed_out(exc)):
+            logger.debug("PostgreSQL libpq probe reached the server at %s:%s", host, port)
+            return "reachable"
+        if _server_unreachable(exc):
+            logger.debug("PostgreSQL libpq probe found %s:%s unreachable", host, port)
+            return "unreachable"
+        logger.debug("PostgreSQL libpq probe timed out for %s:%s", host, port)
+        return "unconfirmed"
+    conn.close()
+    logger.debug("PostgreSQL libpq probe connected to %s:%s", host, port)
+    return "reachable"
 
 
 def _libpq_available(
@@ -259,35 +364,41 @@ def _libpq_available(
     dbname: str,
     hostaddr: str | None,
 ) -> bool:
-    """Return whether libpq can reach PostgreSQL with the janitor connection parameters."""
-    psycopg_mod = _psycopg()
-    logger.debug(
-        "Probing PostgreSQL with libpq host=%s port=%s hostaddr=%s dbname=%s user=%s",
-        host,
-        port,
-        hostaddr,
-        dbname,
-        user,
+    """Return whether cleanup should still try a janitor connection."""
+    outcome = _libpq_probe_outcome(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        dbname=dbname,
+        hostaddr=hostaddr,
     )
-    connect_kwargs: dict[str, Any] = {
-        "host": host,
-        "port": port,
-        "user": user,
-        "password": password,
-        "dbname": dbname,
-        "connect_timeout": _PROBE_CONNECT_TIMEOUT,
-    }
-    if hostaddr is not None:
-        connect_kwargs["hostaddr"] = hostaddr
-    try:
-        conn = psycopg_mod.connect(**connect_kwargs)
-    except psycopg_mod.Error as exc:
-        available = not _server_unreachable(exc)
-        logger.debug("PostgreSQL libpq probe result for %s:%s is %s", host, port, available)
-        return available
-    conn.close()
-    logger.debug("PostgreSQL libpq probe connected to %s:%s", host, port)
-    return True
+    available = outcome != "unreachable"
+    logger.debug("PostgreSQL libpq probe result for %s:%s is %s", host, port, available)
+    return available
+
+
+def _libpq_confirmed_reachable(
+    *,
+    host: str,
+    port: str | int,
+    user: str,
+    password: str | None,
+    dbname: str,
+    hostaddr: str | None,
+) -> bool:
+    """Return whether a short libpq probe confirmed that PostgreSQL answered."""
+    outcome = _libpq_probe_outcome(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        dbname=dbname,
+        hostaddr=hostaddr,
+    )
+    confirmed = outcome == "reachable"
+    logger.debug("PostgreSQL libpq confirmed reachable=%s for %s:%s", confirmed, host, port)
+    return confirmed
 
 
 def _executor_running_state(executor: object | None) -> bool | None:
@@ -336,6 +447,34 @@ def _postgres_available(
             return False
         logger.debug("PostgreSQL executor status is unknown; falling back to libpq")
     return _libpq_available(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        dbname=dbname,
+        hostaddr=hostaddr,
+    )
+
+
+def _postgres_confirmed_reachable(
+    host: str,
+    port: str | int,
+    executor: object | None = None,
+    *,
+    user: str = "postgres",
+    password: str | None = None,
+    dbname: str = "postgres",
+    hostaddr: str | None = None,
+) -> bool:
+    """Return whether teardown confirmed that PostgreSQL answered."""
+    if executor is not None:
+        state = _executor_running_state(executor)
+        if state is True:
+            return True
+        if state is False:
+            return False
+        logger.debug("PostgreSQL executor status is unknown; confirming with libpq")
+    return _libpq_confirmed_reachable(
         host=host,
         port=port,
         user=user,
@@ -562,7 +701,7 @@ def _drop_template_if_available(
     try:
         janitor.drop()
     except TimeoutError:
-        if _postgres_available(
+        if _postgres_confirmed_reachable(
             str(noop_exec.host),
             noop_exec.port,
             executor,
