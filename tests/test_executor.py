@@ -2387,6 +2387,81 @@ def test_postgresql_noproc_reads_system_service_when_home_is_unavailable(
     assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.2"
 
 
+def test_postgresql_noproc_reads_system_service_when_user_file_cannot_be_inspected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """PGSYSCONFDIR still supplies the service hostaddr when the user file cannot be inspected."""
+    user_file = tmp_path / "home" / ".pg_service.conf"
+    system_dir = tmp_path / "sysconf"
+    system_dir.mkdir()
+    (system_dir / "pg_service.conf").write_text("[pytestpostgresql]\nhostaddr=127.0.0.2\n", encoding="utf-8")
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setenv("PGSYSCONFDIR", str(system_dir))
+    monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._user_service_file", lambda: user_file)
+    original_is_file = Path.is_file
+
+    def _is_file(self: Path) -> bool:
+        if self == user_file:
+            raise PermissionError("permission denied")
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _is_file)
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    fixture_func = postgresql_noproc(host="database.invalid", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock) as janitor_cls,
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="database.invalid", port=5432)
+        generator = raw_func(MagicMock())
+        next(generator)
+        next(generator, None)
+
+    assert janitor_cls.call_args.kwargs["hostaddr"] == "127.0.0.2"
+    assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.2"
+
+
+def test_postgresql_noproc_reraises_when_explicit_service_file_cannot_be_inspected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unreadable PGSERVICEFILE fails setup instead of using the system service file."""
+    user_file = tmp_path / "custom.conf"
+    system_dir = tmp_path / "sysconf"
+    system_dir.mkdir()
+    (system_dir / "pg_service.conf").write_text("[pytestpostgresql]\nhostaddr=127.0.0.2\n", encoding="utf-8")
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setenv("PGSERVICEFILE", str(user_file))
+    monkeypatch.setenv("PGSYSCONFDIR", str(system_dir))
+    original_is_file = Path.is_file
+
+    def _is_file(self: Path) -> bool:
+        if self == user_file:
+            raise PermissionError("permission denied")
+        return original_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _is_file)
+    fixture_func = postgresql_noproc(host="database.invalid", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor") as janitor_cls,
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="database.invalid", port=5432)
+        generator = raw_func(MagicMock())
+        with pytest.raises(PermissionError, match="permission denied"):
+            next(generator)
+
+    janitor_cls.assert_not_called()
+
+
 def test_user_service_file_uses_passwd_home_for_libpq_14(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

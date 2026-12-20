@@ -271,6 +271,13 @@ def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[boo
     return found, hostaddr
 
 
+def _service_candidate_is_file(candidate: Path) -> bool:
+    """Return whether a service-file candidate is a regular file."""
+    exists = candidate.is_file()
+    logger.debug("PostgreSQL service file %s is_file=%s", candidate, exists)
+    return exists
+
+
 def _service_lookup() -> tuple[bool, str | None, bool]:
     """Return whether PGSERVICE was found, any hostaddr, and LDAP delegation."""
     service_name = os.environ.get("PGSERVICE")
@@ -278,8 +285,16 @@ def _service_lookup() -> tuple[bool, str | None, bool]:
         return False, None, False
     explicit_user_file = os.environ.get("PGSERVICEFILE")
     for index, candidate in enumerate(_service_file_candidates()):
-        if not candidate.is_file():
-            if explicit_user_file and index == 0:
+        explicit_candidate = bool(explicit_user_file) and index == 0
+        try:
+            candidate_exists = _service_candidate_is_file(candidate)
+        except OSError:
+            logger.debug("Could not inspect PostgreSQL service file %s", candidate, exc_info=True)
+            if explicit_candidate:
+                raise
+            continue
+        if not candidate_exists:
+            if explicit_candidate:
                 logger.debug(
                     "PGSERVICEFILE %s is missing; libpq will not fall back to the system service file",
                     candidate,
