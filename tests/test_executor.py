@@ -2794,6 +2794,9 @@ def test_postgres_available_treats_server_errors_as_reachable(monkeypatch: pytes
         "- host: '127.0.0.2', port: '5432', hostaddr: '127.0.0.2': connection refused"
     )
     assert _server_unreachable(mixed_timeout_error) is False
+    fake_psycopg.connect.side_effect = mixed_timeout_error
+    assert _postgres_available("127.0.0.1,127.0.0.2", 5432) is True
+    assert _postgres_confirmed_reachable("127.0.0.1,127.0.0.2", 5432) is False
 
 
 def test_postgres_available_honours_pgservice(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3368,9 +3371,9 @@ def test_actual_postgresql_start_darwin(
     assert_executor_start_stop(executor)
 
 
-@pytest.mark.parametrize("platform_name", ["Linux", "Darwin"])
-def test_prepare_dir_does_not_create_datadir_on_non_freebsd(tmp_path: Path, platform_name: str) -> None:
-    """Non-FreeBSD platforms defer data directory creation to initdb."""
+@pytest.mark.parametrize("platform_name", ["Linux", "Darwin", "FreeBSD"])
+def test_prepare_dir_does_not_create_datadir_on_unix(tmp_path: Path, platform_name: str) -> None:
+    """Unix platforms defer data directory creation to initdb."""
     with patch("pytest_postgresql.factories.process.platform.system", return_value=platform_name):
         datadir, logfile_path = process._prepare_dir(tmp_path, 5432, "test")
 
@@ -3390,10 +3393,40 @@ def test_prepare_dir_uses_flat_temp_datadir_on_windows(tmp_path: Path) -> None:
     assert not datadir.exists()
 
 
-def test_prepare_dir_creates_datadir_on_freebsd(tmp_path: Path) -> None:
-    """FreeBSD needs pg_hba.conf appended before initdb runs."""
-    with patch("pytest_postgresql.factories.process.platform.system", return_value="FreeBSD"):
-        datadir, _ = process._prepare_dir(tmp_path, 5432, "test")
+def test_init_directory_appends_freebsd_trust_rule(tmp_path: Path) -> None:
+    """FreeBSD appends a TCP trust rule after initdb creates pg_hba.conf."""
+    datadir = tmp_path / "data"
+    executor = _minimal_executor(str(datadir))
 
-    assert datadir.exists()
+    def _fake_initdb(*_args: object, **_kwargs: object) -> None:
+        datadir.mkdir()
+        (datadir / "pg_hba.conf").write_text("# default\n", encoding="utf-8")
+
+    with (
+        patch.object(executor, "clean_directory"),
+        patch.object(executor, "_run_initdb", side_effect=_fake_initdb),
+        patch("pytest_postgresql.executors.proc.platform.system", return_value="FreeBSD"),
+    ):
+        executor.init_directory()
+
     assert (datadir / "pg_hba.conf").read_text(encoding="utf-8").endswith("host all all 0.0.0.0/0 trust\n")
+    assert executor._directory_initialised is True
+
+
+def test_init_directory_leaves_pg_hba_unchanged_outside_freebsd(tmp_path: Path) -> None:
+    """Non-FreeBSD initialisation keeps the pg_hba.conf written by initdb."""
+    datadir = tmp_path / "data"
+    executor = _minimal_executor(str(datadir))
+
+    def _fake_initdb(*_args: object, **_kwargs: object) -> None:
+        datadir.mkdir()
+        (datadir / "pg_hba.conf").write_text("# default\n", encoding="utf-8")
+
+    with (
+        patch.object(executor, "clean_directory"),
+        patch.object(executor, "_run_initdb", side_effect=_fake_initdb),
+        patch("pytest_postgresql.executors.proc.platform.system", return_value="Linux"),
+    ):
+        executor.init_directory()
+
+    assert (datadir / "pg_hba.conf").read_text(encoding="utf-8") == "# default\n"

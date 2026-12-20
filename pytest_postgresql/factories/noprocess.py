@@ -269,6 +269,13 @@ def _attempt_unreachable(message: str) -> bool:
     return any(marker in lowered for marker in _UNREACHABLE_MARKERS)
 
 
+def _attempt_answered(message: str) -> bool:
+    """Return whether one connection attempt received a PostgreSQL response."""
+    answered = not _attempt_timed_out(message) and not _attempt_unreachable(message)
+    logger.debug("Connection attempt answered=%s: %s", answered, message)
+    return answered
+
+
 def _server_unreachable(exc: BaseException) -> bool:
     """Return whether every libpq attempt failed to reach PostgreSQL."""
     if getattr(exc, "sqlstate", None):
@@ -280,12 +287,20 @@ def _server_unreachable(exc: BaseException) -> bool:
     return unreachable
 
 
-def _probe_timed_out(exc: BaseException) -> bool:
-    """Return whether every libpq attempt ended with a client timeout."""
+def _probe_error_outcome(exc: BaseException) -> str:
+    """Classify a libpq probe error from the individual connection attempts."""
+    if getattr(exc, "sqlstate", None):
+        logger.debug("libpq probe reached PostgreSQL with sqlstate %s", getattr(exc, "sqlstate", None))
+        return "reachable"
     attempts = _probe_attempt_messages(exc)
-    timed_out = bool(attempts) and all(_attempt_timed_out(attempt) for attempt in attempts)
-    logger.debug("libpq probe error classified timed_out=%s: %s", timed_out, exc)
-    return timed_out
+    if any(_attempt_answered(attempt) for attempt in attempts):
+        logger.debug("libpq probe received a PostgreSQL response: %s", exc)
+        return "reachable"
+    if attempts and all(_attempt_unreachable(attempt) for attempt in attempts):
+        logger.debug("libpq probe found every connection attempt unreachable: %s", exc)
+        return "unreachable"
+    logger.debug("libpq probe result is unconfirmed: %s", exc)
+    return "unconfirmed"
 
 
 def _libpq_connect_kwargs(
@@ -342,14 +357,9 @@ def _libpq_probe_outcome(
             )
         )
     except psycopg_mod.Error as exc:
-        if getattr(exc, "sqlstate", None) or not (_server_unreachable(exc) or _probe_timed_out(exc)):
-            logger.debug("PostgreSQL libpq probe reached the server at %s:%s", host, port)
-            return "reachable"
-        if _server_unreachable(exc):
-            logger.debug("PostgreSQL libpq probe found %s:%s unreachable", host, port)
-            return "unreachable"
-        logger.debug("PostgreSQL libpq probe timed out for %s:%s", host, port)
-        return "unconfirmed"
+        outcome = _probe_error_outcome(exc)
+        logger.debug("PostgreSQL libpq probe outcome for %s:%s is %s", host, port, outcome)
+        return outcome
     conn.close()
     logger.debug("PostgreSQL libpq probe connected to %s:%s", host, port)
     return "reachable"

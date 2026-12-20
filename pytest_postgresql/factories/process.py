@@ -211,10 +211,7 @@ def _prepare_dir(tmpdir: Path, pg_port: PortType, session_token: str) -> tuple[P
         datadir = tmpdir / f"data-{pg_port}"
         logfile_path = tmpdir / f"postgresql.{pg_port}.log"
 
-    if platform.system() == "FreeBSD":
-        datadir.mkdir()
-        with (datadir / "pg_hba.conf").open(mode="a") as conf_file:
-            conf_file.write("host all all 0.0.0.0/0 trust\n")
+    logger.debug("Prepared PostgreSQL datadir %s and logfile %s", datadir, logfile_path)
     return datadir, logfile_path
 
 

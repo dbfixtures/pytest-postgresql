@@ -1,1 +1,1 @@
-Skip template database cleanup during session teardown when the PostgreSQL server has already exited. Keep fixture connections on the endpoint selected at setup, including when ``PGSERVICE`` or a multi-host ``host`` list is used. Preserve the original fixture setup error if shutdown also fails.
+Skip template database cleanup during session teardown when the PostgreSQL server has already exited. Keep fixture connections on the endpoint selected at setup when ``PGSERVICE`` is used. Preserve the original fixture setup error if shutdown also fails.

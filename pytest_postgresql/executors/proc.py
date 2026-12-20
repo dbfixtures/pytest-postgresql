@@ -324,7 +324,17 @@ class PostgreSQLExecutor(TCPExecutor):
             init_directory = self._build_initdb_command(options, pgdata=pgdata)
             self._run_initdb(init_directory)
 
+        self._configure_freebsd_hba()
         self._directory_initialised = True
+
+    def _configure_freebsd_hba(self) -> None:
+        """Allow FreeBSD TCP connections after initdb creates pg_hba.conf."""
+        if platform.system() != "FreeBSD":
+            return
+        hba_path = Path(self.datadir) / "pg_hba.conf"
+        logger.debug("Appending FreeBSD trust rule to %s", hba_path)
+        with hba_path.open(mode="a", encoding="utf-8") as conf_file:
+            conf_file.write("host all all 0.0.0.0/0 trust\n")
 
     def wait_for_postgres(self) -> None:
         """Wait for postgresql being started."""
