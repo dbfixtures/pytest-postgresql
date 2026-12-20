@@ -268,6 +268,33 @@ def _libpq_available(
     return True
 
 
+def _executor_running_state(executor: object | None) -> bool | None:
+    """Return True if running, False if stopped, or None if the status is unknown."""
+    if executor is None:
+        return None
+    state_method = getattr(type(executor), "running_state", None)
+    if callable(state_method):
+        try:
+            state = state_method(executor)
+        except OSError:
+            logger.exception("PostgreSQL executor running_state() probe failed")
+            return None
+        logger.debug("PostgreSQL executor running_state() probe result is %s", state)
+        if state is True or state is False or state is None:
+            return state
+        return None
+    running = getattr(executor, "running", None)
+    if not callable(running):
+        return None
+    try:
+        available = bool(running())
+    except OSError:
+        logger.exception("PostgreSQL executor running() probe failed; falling back to libpq")
+        return None
+    logger.debug("PostgreSQL executor running() probe result is %s", available)
+    return available
+
+
 def _postgres_available(
     host: str,
     port: str | int,
@@ -279,15 +306,13 @@ def _postgres_available(
     hostaddr: str | None = None,
 ) -> bool:
     """Return whether the session server can still accept a janitor connection."""
-    running = getattr(executor, "running", None)
-    if callable(running):
-        try:
-            available = bool(running())
-        except OSError:
-            logger.exception("PostgreSQL executor running() probe failed; falling back to libpq")
-        else:
-            logger.debug("PostgreSQL executor running() probe result is %s", available)
-            return available
+    if executor is not None:
+        state = _executor_running_state(executor)
+        if state is True:
+            return True
+        if state is False:
+            return False
+        logger.debug("PostgreSQL executor status is unknown; falling back to libpq")
     return _libpq_available(
         host=host,
         port=port,
@@ -309,15 +334,8 @@ def _probe_kwargs(noop_exec: NoopExecutor, hostaddr: str | None) -> dict[str, An
 
 
 def _executor_reported_stopped(executor: object | None) -> bool:
-    """Return True only when ``running()`` reported a stop without raising."""
-    running = getattr(executor, "running", None)
-    if not callable(running):
-        return False
-    try:
-        stopped = running() is False
-    except OSError:
-        logger.exception("PostgreSQL executor running() probe failed; teardown will retry the availability check")
-        return False
+    """Return True only when the executor confirmed that PostgreSQL stopped."""
+    stopped = _executor_running_state(executor) is False
     logger.debug("PostgreSQL executor reported stopped=%s during cleanup", stopped)
     return stopped
 
@@ -397,6 +415,24 @@ class _NoprocConnection:
     maintenance_dbname: str
     template_dbname: str | None
     base: Any
+
+
+def _adopt_connected_hostaddr(
+    janitor: DatabaseJanitor,
+    noop_exec: NoopExecutor,
+    hostaddr: str | None,
+) -> str | None:
+    """Freeze the address libpq used when setup could not resolve PGSERVICE."""
+    if hostaddr is not None:
+        return hostaddr
+    resolved = getattr(janitor, "connected_hostaddr", None)
+    if not isinstance(resolved, str):
+        logger.debug("Janitor has no connected hostaddr to freeze; leaving %r", hostaddr)
+        return hostaddr
+    logger.debug("Freezing hostaddr %r from the noproc setup connection", resolved)
+    janitor.hostaddr = resolved
+    noop_exec.hostaddr = resolved
+    return resolved
 
 
 def _hostaddr_for_noproc(connection: _NoprocConnection) -> str | None:
@@ -550,7 +586,9 @@ def _postgresql_noproc_session(
     try:
         if config.drop_test_database:
             janitor.drop()
+            hostaddr = _adopt_connected_hostaddr(janitor, noop_exec, hostaddr)
         janitor.init()
+        hostaddr = _adopt_connected_hostaddr(janitor, noop_exec, hostaddr)
         template_created = True
         for load_element in pg_load:
             janitor.load(load_element)

@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
@@ -1976,6 +1976,37 @@ def test_postgresql_noproc_leaves_unresolved_pgservice_to_libpq(
     assert "hostaddr" not in fake_psycopg.connect.call_args.kwargs
 
 
+def test_postgresql_noproc_freezes_hostaddr_from_unresolved_pgservice_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unresolved PGSERVICE keeps the address libpq used during template setup."""
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._user_service_file", lambda: tmp_path / "missing.conf")
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    janitor_mock.connected_hostaddr = "127.0.0.1"
+    fixture_func = postgresql_noproc(host="database.invalid", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="database.invalid", port=5432)
+        generator = raw_func(MagicMock())
+        noop_exec = next(generator)
+        monkeypatch.setenv("PGHOSTADDR", "203.0.113.1")
+        next(generator, None)
+
+    assert noop_exec.hostaddr == "127.0.0.1"
+    assert janitor_mock.hostaddr == "127.0.0.1"
+    assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.1"
+
+
 def test_postgresql_noproc_probes_unresolved_pgservice_when_depended_server_stops(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2702,6 +2733,57 @@ def test_cleanup_keeps_resources_when_status_check_fails(tmp_path: Path) -> None
     executor.clean_directory.assert_called_once()
     assert Path(executor.logfile).exists()
     assert port_file.exists()
+
+
+class _UnknownStatusExecutor:
+    """Executor stub whose pg_ctl status cannot confirm a stop."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        """Store cleanup paths used by the process fixture helpers."""
+        self.datadir = str(tmp_path / "data")
+        self.logfile = str(tmp_path / "postgresql.log")
+        Path(self.logfile).write_text("log", encoding="utf-8")
+        self.cleaned = False
+
+    def stop(self) -> None:
+        """Simulate a shutdown failure while status is unknown."""
+        raise RuntimeError("stop failed")
+
+    def running_state(self) -> bool | None:
+        """Report an unknown postmaster status."""
+        return None
+
+    def running(self) -> bool:
+        """Return False because unknown status is not a confirmed running server."""
+        return False
+
+    def clean_directory(self) -> None:
+        """Record that directory cleanup still ran."""
+        self.cleaned = True
+
+
+def test_cleanup_keeps_resources_when_status_is_unknown(tmp_path: Path) -> None:
+    """Unknown pg_ctl status is not treated as a confirmed shutdown."""
+    executor = _UnknownStatusExecutor(tmp_path)
+    port_file = tmp_path / "postgresql-5432.port"
+    port_file.write_text("pg_port 5432\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="stop failed"):
+        _cleanup_executor_resources(cast(PostgreSQLExecutor, executor), port_file)
+
+    assert executor.cleaned is True
+    assert Path(executor.logfile).exists()
+    assert port_file.exists()
+
+
+def test_postgres_available_falls_back_to_libpq_when_status_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unknown executor status still lets the libpq probe decide availability."""
+    executor = _UnknownStatusExecutor(tmp_path)
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    assert _postgres_available("127.0.0.1", 5432, executor) is True
+    fake_psycopg.connect.assert_called_once()
 
 
 def test_postgresql_proc_loads_template_and_honours_drop_and_autocommit(

@@ -1,5 +1,6 @@
 """Database Janitor tests."""
 
+import logging
 import sys
 from dataclasses import dataclass
 from functools import partial
@@ -65,6 +66,17 @@ def test_cursor_passes_hostaddr_when_configured(connect_mock: MagicMock) -> None
             port="1234",
             hostaddr="127.0.0.1",
         )
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_records_connected_hostaddr_when_unset(connect_mock: MagicMock) -> None:
+    """A janitor without hostaddr records the address libpq used."""
+    conn_mock = MagicMock()
+    conn_mock.info.get_parameters.return_value = {"hostaddr": "127.0.0.1"}
+    connect_mock.return_value = conn_mock
+    janitor = DatabaseJanitor(user="user", host="database.invalid", port="1234", dbname="database_name")
+    with janitor.cursor():
+        assert janitor.connected_hostaddr == "127.0.0.1"
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")
@@ -536,6 +548,26 @@ def test_janitor_partial_loader_still_receives_hostaddr_when_other_arg_bound() -
     janitor.load(partial(loader, "seed"))
     assert received["name"] == "seed"
     assert received["hostaddr"] == "127.0.0.1"
+
+
+def test_loader_debug_logs_omit_bound_partial_values(caplog: pytest.LogCaptureFixture) -> None:
+    """Loader diagnostics name bound keywords without writing their values."""
+    secret = "postgresql://user:s3cret@source/db"
+
+    def loader(**kwargs: object) -> None:
+        return None
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    with caplog.at_level(logging.DEBUG, logger="pytest_postgresql.janitor"):
+        janitor.load(partial(loader, source_dsn=secret))
+    assert secret not in caplog.text
+    assert "source_dsn" in caplog.text
 
 
 @pytest.mark.asyncio

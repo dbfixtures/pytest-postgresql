@@ -240,9 +240,9 @@ class PostgreSQLExecutor(TCPExecutor):
         if not os.path.isdir(self.datadir):
             self._directory_initialised = False
             return
-        if self.running():
+        if self.running_state() is not False:
             logger.warning(
-                "Skipping removal of %s because PostgreSQL is still running",
+                "Skipping removal of %s because PostgreSQL is still running or its status is unknown",
                 self.datadir,
             )
             return
@@ -347,9 +347,15 @@ class PostgreSQLExecutor(TCPExecutor):
         assert matches is not None
         return parse(matches.groupdict()["version"])
 
-    def running(self) -> bool:
-        """Check if server is running."""
+    def running_state(self) -> bool | None:
+        """Return True if running, False if stopped, or None if status is unknown.
+
+        ``pg_ctl status`` exits 0 when the server is running and 3 when it is
+        not. Other codes, including 4 for an inaccessible data directory, mean
+        the status could not be confirmed.
+        """
         if not os.path.exists(self.datadir):
+            logger.debug("PostgreSQL datadir %s is missing; treating the server as stopped", self.datadir)
             return False
         try:
             result = subprocess.run(
@@ -365,7 +371,22 @@ class PostgreSQLExecutor(TCPExecutor):
                 self.datadir,
             )
             return True
-        return result.returncode == 0
+        if result.returncode == 0:
+            logger.debug("pg_ctl status reports PostgreSQL is running in %s", self.datadir)
+            return True
+        if result.returncode == 3:
+            logger.debug("pg_ctl status reports PostgreSQL is stopped in %s", self.datadir)
+            return False
+        logger.warning(
+            "pg_ctl status returned %s for datadir %s; PostgreSQL status is unknown",
+            result.returncode,
+            self.datadir,
+        )
+        return None
+
+    def running(self) -> bool:
+        """Check if server is running."""
+        return self.running_state() is True
 
     def check_subprocess(self) -> bool:
         """Check whether the PostgreSQL server is ready.

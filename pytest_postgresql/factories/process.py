@@ -42,7 +42,19 @@ PortType = port_for.PortType  # mypy requires explicit export
 
 def _executor_running_state(postgresql_executor: PostgreSQLExecutor) -> bool | None:
     """Return whether PostgreSQL is running, or None if the status check cannot run."""
+    state_method = getattr(type(postgresql_executor), "running_state", None)
     try:
+        if callable(state_method):
+            state = state_method(postgresql_executor)
+            logger.debug(
+                "PostgreSQL running_state() for datadir %s is %s",
+                postgresql_executor.datadir,
+                state,
+            )
+            if state is True or state is False or state is None:
+                return state
+            logger.debug("Ignoring unexpected running_state() result %r", state)
+            return None
         running = postgresql_executor.running()
     except OSError:
         logger.exception(

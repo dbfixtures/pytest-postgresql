@@ -39,6 +39,46 @@ FileCopyMethod = Literal["copy", "clone"]
 logger = logging.getLogger(__name__)
 
 
+def _loader_debug_name(loader: object) -> str:
+    """Return a diagnostic name that omits bound argument values."""
+    if isinstance(loader, partial):
+        bound_keywords = sorted(loader.keywords) if loader.keywords else []
+        logger.debug(
+            "Building partial loader name for %s with %s positional and keywords %s",
+            _loader_debug_name(loader.func),
+            len(loader.args),
+            bound_keywords,
+        )
+        return f"partial({_loader_debug_name(loader.func)}, positional={len(loader.args)}, keywords={bound_keywords})"
+    name = getattr(loader, "__qualname__", None) or getattr(loader, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    return type(loader).__name__
+
+
+def _hostaddr_from_connection(conn: Any) -> str | None:
+    """Return the hostaddr libpq used for an open connection, if it is known."""
+    info = getattr(conn, "info", None)
+    get_parameters = getattr(info, "get_parameters", None)
+    if callable(get_parameters):
+        try:
+            params = get_parameters()
+        except Exception:
+            logger.debug("Could not read connection parameters for hostaddr capture", exc_info=True)
+            params = None
+        if isinstance(params, dict):
+            value = params.get("hostaddr")
+            if isinstance(value, str):
+                logger.debug("Captured hostaddr %r from connection parameters", value)
+                return value
+    hostaddr = getattr(info, "hostaddr", None)
+    if isinstance(hostaddr, str):
+        logger.debug("Captured hostaddr %r from connection info", hostaddr)
+        return hostaddr
+    logger.debug("Connection did not expose a usable hostaddr")
+    return None
+
+
 def _psycopg() -> Any:
     """Return psycopg, honouring replacements of ``janitor.psycopg``."""
     return importlib.import_module(__name__).psycopg
@@ -49,19 +89,19 @@ def _callable_accepts_keyword(loader: Callable[..., Any], name: str) -> bool:
     try:
         signature = inspect.signature(loader)
     except (TypeError, ValueError):
-        logger.debug("Could not inspect loader %r for keyword %s", loader, name)
+        logger.debug("Could not inspect loader %s for keyword %s", _loader_debug_name(loader), name)
         return False
     for parameter in signature.parameters.values():
         if parameter.kind == inspect.Parameter.VAR_KEYWORD:
-            logger.debug("Loader %r accepts **kwargs, including %s", loader, name)
+            logger.debug("Loader %s accepts **kwargs, including %s", _loader_debug_name(loader), name)
             return True
         if parameter.name == name and parameter.kind in {
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         }:
-            logger.debug("Loader %r accepts keyword %s", loader, name)
+            logger.debug("Loader %s accepts keyword %s", _loader_debug_name(loader), name)
             return True
-    logger.debug("Loader %r does not accept keyword %s", loader, name)
+    logger.debug("Loader %s does not accept keyword %s", _loader_debug_name(loader), name)
     return False
 
 
@@ -81,9 +121,9 @@ def _unwrap_partial(
         if layer.keywords:
             keywords.update(layer.keywords)
     logger.debug(
-        "Unwrapped loader %r to %r with %s positional and keywords %s",
-        loader,
-        current,
+        "Unwrapped loader %s to %s with %s positional and keywords %s",
+        _loader_debug_name(loader),
+        _loader_debug_name(current),
         len(positional),
         sorted(keywords),
     )
@@ -95,7 +135,7 @@ def _positional_parameter_names(loader: Callable[..., Any]) -> list[str]:
     try:
         signature = inspect.signature(loader)
     except (TypeError, ValueError):
-        logger.debug("Could not inspect loader %r for positional parameters", loader)
+        logger.debug("Could not inspect loader %s for positional parameters", _loader_debug_name(loader))
         return []
     names: list[str] = []
     for parameter in signature.parameters.values():
@@ -113,16 +153,16 @@ def _hostaddr_already_bound(loader: Callable[..., Any]) -> bool:
     """Return whether a partial loader already supplies ``hostaddr``."""
     underlying, positional, keywords = _unwrap_partial(loader)
     if "hostaddr" in keywords:
-        logger.debug("Loader %r already binds hostaddr as a keyword", loader)
+        logger.debug("Loader %s already binds hostaddr as a keyword", _loader_debug_name(loader))
         return True
     if not positional:
         return False
     positional_names = _positional_parameter_names(underlying)
     for index in range(min(len(positional), len(positional_names))):
         if positional_names[index] == "hostaddr":
-            logger.debug("Loader %r already binds hostaddr positionally", loader)
+            logger.debug("Loader %s already binds hostaddr positionally", _loader_debug_name(loader))
             return True
-    logger.debug("Loader %r has no bound hostaddr", loader)
+    logger.debug("Loader %s has no bound hostaddr", _loader_debug_name(loader))
     return False
 
 
@@ -203,6 +243,7 @@ class BaseDatabaseJanitor:
         self.password = password
         self.host = host
         self.hostaddr = hostaddr
+        self.connected_hostaddr: str | None = None
         self.port = port
         self.dbname = dbname
         self.template_dbname = template_dbname
@@ -243,6 +284,14 @@ class BaseDatabaseJanitor:
             connect_kwargs["hostaddr"] = self.hostaddr
         return connect_kwargs
 
+    def _remember_connected_hostaddr(self, conn: Any) -> None:
+        """Record the hostaddr used by a successful admin connection."""
+        resolved = _hostaddr_from_connection(conn)
+        if resolved is None:
+            return
+        self.connected_hostaddr = resolved
+        logger.debug("Recorded connected hostaddr %r", resolved)
+
     def _loader_kwargs(self, load: Callable | str | Path) -> dict[str, Any]:
         """Return loader connection arguments shared by built-in and custom loaders."""
         loader_kwargs: dict[str, Any] = {
@@ -262,20 +311,20 @@ class BaseDatabaseJanitor:
         hostaddr_bound = _hostaddr_already_bound(loader)
         if self.hostaddr is None or hostaddr_bound:
             logger.debug(
-                "Leaving loader hostaddr unchanged for %r (janitor hostaddr=%r, bound=%s)",
-                loader,
+                "Leaving loader hostaddr unchanged for %s (janitor hostaddr=%r, bound=%s)",
+                _loader_debug_name(loader),
                 self.hostaddr,
                 hostaddr_bound,
             )
             return loader_kwargs
         builtin_sql = loader_func is sql_loader or loader_func is sql_async
         if builtin_sql or _callable_accepts_keyword(loader, "hostaddr"):
-            logger.debug("Passing janitor hostaddr %r to loader %r", self.hostaddr, loader)
+            logger.debug("Passing janitor hostaddr %r to loader %s", self.hostaddr, _loader_debug_name(loader))
             loader_kwargs["hostaddr"] = self.hostaddr
             return loader_kwargs
         logger.debug(
-            "Loader %r cannot receive hostaddr; leaving address selection to the loader",
-            loader,
+            "Loader %s cannot receive hostaddr; leaving address selection to the loader",
+            _loader_debug_name(loader),
         )
         return loader_kwargs
 
@@ -381,6 +430,7 @@ class DatabaseJanitor(BaseDatabaseJanitor):
             return cast("psycopg.Connection", psycopg_mod.connect(**self._connect_kwargs(dbname)))
 
         conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError)
+        self._remember_connected_hostaddr(conn)
         if self.isolation_level is not None:
             conn.isolation_level = self.isolation_level
         # We must not run a transaction since we create a database.
@@ -500,6 +550,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
         conn = await retry_async(
             connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError
         )
+        self._remember_connected_hostaddr(conn)
         try:
             if self.isolation_level is not None:
                 await conn.set_isolation_level(self.isolation_level)
