@@ -114,12 +114,18 @@ def _service_section_name(line: str) -> str | None:
     return line[1 : line.index("]")]
 
 
-def _scan_service_lines(lines: list[str], service_name: str) -> tuple[bool, str | None]:
+def _is_ldap_service_line(line: str) -> bool:
+    """Return whether a service-file line delegates lookup to LDAP."""
+    return line.lower().startswith("ldap://")
+
+
+def _scan_service_lines(lines: list[str], service_name: str) -> tuple[bool, str | None, bool]:
     """Scan service-file lines until the selected section ends."""
     in_section = False
     found = False
     hostaddr: str | None = None
     hostaddr_seen = False
+    ldap_delegated = False
     for raw_line in lines:
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -131,13 +137,18 @@ def _scan_service_lines(lines: list[str], service_name: str) -> tuple[bool, str 
             in_section = section_name == service_name
             found = in_section
             continue
-        if in_section:
-            hostaddr_seen, hostaddr = _first_service_hostaddr(
-                line,
-                hostaddr_seen=hostaddr_seen,
-                hostaddr=hostaddr,
-            )
-    return found, hostaddr
+        if not in_section:
+            continue
+        if _is_ldap_service_line(line):
+            ldap_delegated = True
+            logger.debug("PostgreSQL service %s delegates connection parameters to LDAP", service_name)
+            continue
+        hostaddr_seen, hostaddr = _first_service_hostaddr(
+            line,
+            hostaddr_seen=hostaddr_seen,
+            hostaddr=hostaddr,
+        )
+    return found, hostaddr, ldap_delegated
 
 
 def _first_service_hostaddr(
@@ -156,8 +167,8 @@ def _first_service_hostaddr(
     return True, stripped
 
 
-def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[bool, str | None]:
-    """Return whether the service section exists and any hostaddr it defines.
+def _service_file_lookup(candidate: Path, service_name: str) -> tuple[bool, str | None, bool]:
+    """Return whether the service section exists, any hostaddr, and LDAP delegation.
 
     Parsing stops at the end of the selected section, matching libpq. Later
     duplicate sections therefore do not invalidate the selected service.
@@ -166,20 +177,28 @@ def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[boo
         lines = candidate.read_bytes().decode("utf-8", errors="surrogateescape").splitlines()
     except OSError:
         logger.debug("Could not read PostgreSQL service file %s", candidate, exc_info=True)
-        return False, None
-    found, hostaddr = _scan_service_lines(lines, service_name)
-    if found and hostaddr is not None:
+        return False, None, False
+    found, hostaddr, ldap_delegated = _scan_service_lines(lines, service_name)
+    if found and ldap_delegated:
+        logger.debug("PostgreSQL service %s in %s delegates address lookup to LDAP", service_name, candidate)
+    elif found and hostaddr is not None:
         logger.debug("Read hostaddr %r from PostgreSQL service %s in %s", hostaddr, service_name, candidate)
     elif found:
         logger.debug("PostgreSQL service %s in %s has no hostaddr", service_name, candidate)
+    return found, hostaddr, ldap_delegated
+
+
+def _hostaddr_from_service_file(candidate: Path, service_name: str) -> tuple[bool, str | None]:
+    """Return whether the service section exists and any hostaddr it defines."""
+    found, hostaddr, _ldap_delegated = _service_file_lookup(candidate, service_name)
     return found, hostaddr
 
 
-def _service_lookup() -> tuple[bool, str | None]:
-    """Return whether PGSERVICE was found and any hostaddr from the winning file."""
+def _service_lookup() -> tuple[bool, str | None, bool]:
+    """Return whether PGSERVICE was found, any hostaddr, and LDAP delegation."""
     service_name = os.environ.get("PGSERVICE")
     if not service_name:
-        return False, None
+        return False, None, False
     explicit_user_file = os.environ.get("PGSERVICEFILE")
     for index, candidate in enumerate(_service_file_candidates()):
         if not candidate.is_file():
@@ -188,18 +207,21 @@ def _service_lookup() -> tuple[bool, str | None]:
                     "PGSERVICEFILE %s is missing; libpq will not fall back to the system service file",
                     candidate,
                 )
-                return False, None
+                return False, None, False
             continue
-        section_found, hostaddr = _hostaddr_from_service_file(candidate, service_name)
+        section_found, hostaddr, ldap_delegated = _service_file_lookup(candidate, service_name)
         if section_found:
-            return True, hostaddr
+            return True, hostaddr, ldap_delegated
     logger.debug("PGSERVICE %s was not found in the readable service files", service_name)
-    return False, None
+    return False, None, False
 
 
 def _captured_hostaddr() -> str | None:
     """Return the hostaddr fixture-owned connections must keep using."""
-    service_found, service_hostaddr = _service_lookup()
+    service_found, service_hostaddr, ldap_delegated = _service_lookup()
+    if ldap_delegated:
+        logger.debug("PGSERVICE delegates connection parameters to LDAP; leaving address selection to libpq")
+        return None
     if service_hostaddr is not None:
         logger.debug("Captured PGSERVICE hostaddr %r for noproc connections", service_hostaddr)
         return service_hostaddr
@@ -417,6 +439,28 @@ class _NoprocConnection:
     base: Any
 
 
+def _adopt_connected_host(janitor: DatabaseJanitor, noop_exec: NoopExecutor) -> None:
+    """Replace a host list with the single host libpq selected during setup."""
+    connected_host = getattr(janitor, "connected_host", None)
+    if not isinstance(connected_host, str) or not connected_host or "," in connected_host:
+        logger.debug("Janitor has no single connected host to freeze; keeping %r", janitor.host)
+        return
+    logger.debug("Freezing host %r from the noproc setup connection", connected_host)
+    janitor.host = connected_host
+    noop_exec.host = connected_host
+
+
+def _adopt_connected_port(janitor: DatabaseJanitor, noop_exec: NoopExecutor) -> None:
+    """Keep later connections on the port libpq selected during setup."""
+    connected_port = getattr(janitor, "connected_port", None)
+    if not isinstance(connected_port, int):
+        logger.debug("Janitor has no connected port to freeze; keeping %r", janitor.port)
+        return
+    logger.debug("Freezing port %s from the noproc setup connection", connected_port)
+    janitor.port = connected_port
+    noop_exec.port = connected_port
+
+
 def _adopt_connected_hostaddr(
     janitor: DatabaseJanitor,
     noop_exec: NoopExecutor,
@@ -425,10 +469,20 @@ def _adopt_connected_hostaddr(
     """Freeze the address libpq used when setup could not resolve PGSERVICE."""
     if hostaddr is not None:
         return hostaddr
+    _adopt_connected_host(janitor, noop_exec)
+    _adopt_connected_port(janitor, noop_exec)
     resolved = getattr(janitor, "connected_hostaddr", None)
     if not isinstance(resolved, str):
         logger.debug("Janitor has no connected hostaddr to freeze; leaving %r", hostaddr)
         return hostaddr
+    current_host = str(getattr(janitor, "host", "") or "")
+    if "," in current_host:
+        logger.debug(
+            "Not freezing hostaddr %r against host list %r; leaving address selection to libpq",
+            resolved,
+            current_host,
+        )
+        return None
     logger.debug("Freezing hostaddr %r from the noproc setup connection", resolved)
     janitor.hostaddr = resolved
     noop_exec.hostaddr = resolved

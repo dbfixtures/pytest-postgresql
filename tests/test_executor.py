@@ -180,7 +180,7 @@ def test_clean_directory_retains_directory_initialised_on_rmtree_failure(tmp_pat
     executor._directory_initialised = True
 
     with (
-        patch.object(executor, "running", return_value=False),
+        patch.object(executor, "running_state", return_value=False),
         patch("pytest_postgresql.executors.proc.shutil.rmtree", side_effect=OSError("permission denied")),
     ):
         executor.clean_directory()
@@ -196,13 +196,31 @@ def test_clean_directory_clears_directory_initialised_on_success(tmp_path: Path)
     executor._directory_initialised = True
 
     with (
-        patch.object(executor, "running", return_value=False),
+        patch.object(executor, "running_state", return_value=False),
         patch("pytest_postgresql.executors.proc.shutil.rmtree") as rmtree_mock,
     ):
         executor.clean_directory()
 
     rmtree_mock.assert_called_once_with(str(datadir))
     assert executor._directory_initialised is False
+
+
+def test_clean_directory_skips_removal_when_status_is_unknown(tmp_path: Path) -> None:
+    """Unknown pg_ctl status must not delete a data directory that may still be live."""
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+    executor = _minimal_executor(str(datadir))
+    executor._directory_initialised = True
+
+    with (
+        patch.object(executor, "running_state", return_value=None),
+        patch("pytest_postgresql.executors.proc.shutil.rmtree") as rmtree_mock,
+    ):
+        executor.clean_directory()
+
+    rmtree_mock.assert_not_called()
+    assert datadir.is_dir()
+    assert executor._directory_initialised is True
 
 
 def test_init_directory_logs_password_file_cleanup_failure(
@@ -2005,6 +2023,146 @@ def test_postgresql_noproc_freezes_hostaddr_from_unresolved_pgservice_connection
     assert noop_exec.hostaddr == "127.0.0.1"
     assert janitor_mock.hostaddr == "127.0.0.1"
     assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.1"
+
+
+def test_postgresql_noproc_adopts_selected_host_from_unresolved_pgservice_host_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An unresolved multi-host PGSERVICE freezes the host and address libpq selected."""
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._user_service_file", lambda: tmp_path / "missing.conf")
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    janitor_mock.host = "127.0.0.1,127.0.0.2"
+    janitor_mock.port = 5432
+    janitor_mock.connected_host = "127.0.0.1"
+    janitor_mock.connected_port = 5432
+    janitor_mock.connected_hostaddr = "127.0.0.1"
+    fixture_func = postgresql_noproc(host="127.0.0.1,127.0.0.2", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="127.0.0.1,127.0.0.2", port=5432)
+        generator = raw_func(MagicMock())
+        noop_exec = next(generator)
+        next(generator, None)
+
+    assert noop_exec.host == "127.0.0.1"
+    assert noop_exec.port == 5432
+    assert noop_exec.hostaddr == "127.0.0.1"
+    assert janitor_mock.host == "127.0.0.1"
+    assert janitor_mock.hostaddr == "127.0.0.1"
+    assert fake_psycopg.connect.call_args.kwargs["host"] == "127.0.0.1"
+    assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.1"
+
+
+def test_postgresql_noproc_does_not_freeze_hostaddr_against_unresolved_host_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A captured address is not applied while the original host list is still in use."""
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._user_service_file", lambda: tmp_path / "missing.conf")
+    _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    janitor_mock.host = "127.0.0.1,127.0.0.2"
+    janitor_mock.hostaddr = None
+    janitor_mock.connected_hostaddr = "127.0.0.1"
+    fixture_func = postgresql_noproc(host="127.0.0.1,127.0.0.2", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="127.0.0.1,127.0.0.2", port=5432)
+        generator = raw_func(MagicMock())
+        noop_exec = next(generator)
+        next(generator, None)
+
+    assert noop_exec.host == "127.0.0.1,127.0.0.2"
+    assert noop_exec.hostaddr is None
+    assert janitor_mock.hostaddr is None
+
+
+def test_postgresql_noproc_leaves_ldap_service_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An LDAP-backed PGSERVICE is not replaced with an empty hostaddr."""
+    service_file = tmp_path / "pg_service.conf"
+    service_file.write_text(
+        "[pytestpostgresql]\n"
+        "dbname=customer\n"
+        "ldap://ldap.example.invalid/cn=dbserver,cn=hosts?pgconnectinfo?base?(objectclass=*)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setenv("PGSERVICEFILE", str(service_file))
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    fixture_func = postgresql_noproc(host="database.invalid", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock) as janitor_cls,
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="database.invalid", port=5432)
+        generator = raw_func(MagicMock())
+        next(generator)
+        next(generator, None)
+
+    assert janitor_cls.call_args.kwargs["hostaddr"] is None
+    assert "hostaddr" not in fake_psycopg.connect.call_args.kwargs
+
+
+def test_postgresql_noproc_freezes_hostaddr_from_ldap_service_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An LDAP-backed PGSERVICE keeps the address libpq used during template setup."""
+    service_file = tmp_path / "pg_service.conf"
+    service_file.write_text(
+        "[pytestpostgresql]\nldap://ldap.example.invalid/cn=dbserver,cn=hosts?pgconnectinfo?base?(objectclass=*)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setenv("PGSERVICEFILE", str(service_file))
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    janitor_mock.connected_host = "database.example"
+    janitor_mock.connected_port = 5432
+    janitor_mock.connected_hostaddr = "127.0.0.8"
+    fixture_func = postgresql_noproc(host="database.invalid", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="database.invalid", port=5432)
+        generator = raw_func(MagicMock())
+        noop_exec = next(generator)
+        next(generator, None)
+
+    assert noop_exec.host == "database.example"
+    assert noop_exec.hostaddr == "127.0.0.8"
+    assert janitor_mock.hostaddr == "127.0.0.8"
+    assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.8"
 
 
 def test_postgresql_noproc_probes_unresolved_pgservice_when_depended_server_stops(

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import psycopg
 import pytest
@@ -77,6 +77,50 @@ def test_cursor_records_connected_hostaddr_when_unset(connect_mock: MagicMock) -
     janitor = DatabaseJanitor(user="user", host="database.invalid", port="1234", dbname="database_name")
     with janitor.cursor():
         assert janitor.connected_hostaddr == "127.0.0.1"
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_records_connected_host_and_port(connect_mock: MagicMock) -> None:
+    """A successful janitor connection records the host and port libpq selected."""
+    conn_mock = MagicMock()
+    conn_mock.info.host = "127.0.0.1"
+    conn_mock.info.port = 5432
+    conn_mock.info.hostaddr = "127.0.0.1"
+    conn_mock.info.get_parameters.return_value = {"host": "127.0.0.1,127.0.0.2"}
+    connect_mock.return_value = conn_mock
+    janitor = DatabaseJanitor(user="user", host="127.0.0.1,127.0.0.2", port="5432", dbname="database_name")
+    with janitor.cursor():
+        assert janitor.connected_host == "127.0.0.1"
+        assert janitor.connected_port == 5432
+        assert janitor.connected_hostaddr == "127.0.0.1"
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_survives_unsupported_hostaddr_inspection(connect_mock: MagicMock) -> None:
+    """Optional hostaddr inspection must not abort a working janitor connection."""
+    conn_mock = MagicMock()
+    conn_mock.info.get_parameters.return_value = {"host": "/tmp"}
+    type(conn_mock.info).hostaddr = PropertyMock(side_effect=psycopg.NotSupportedError("PQhostaddr requires libpq 12"))
+    connect_mock.return_value = conn_mock
+    janitor = DatabaseJanitor(user="user", host="/tmp", port="5432", dbname="database_name")
+    with janitor.cursor() as cur:
+        assert cur is conn_mock.cursor.return_value
+    conn_mock.close.assert_called_once()
+    assert janitor.connected_hostaddr is None
+
+
+@pytest.mark.asyncio
+async def test_async_cursor_survives_unsupported_hostaddr_inspection() -> None:
+    """Async janitor connections also ignore unsupported hostaddr inspection."""
+    conn_mock = _make_async_conn_mock()
+    conn_mock.info.get_parameters.return_value = {"host": "/tmp"}
+    type(conn_mock.info).hostaddr = PropertyMock(side_effect=psycopg.NotSupportedError("PQhostaddr requires libpq 12"))
+    connect_mock = AsyncMock(return_value=conn_mock)
+    with patch("pytest_postgresql.janitor.psycopg.AsyncConnection.connect", connect_mock):
+        janitor = AsyncDatabaseJanitor(user="user", host="/tmp", port="5432", dbname="database_name")
+        async with janitor.cursor():
+            assert janitor.connected_hostaddr is None
+    conn_mock.close.assert_awaited_once()
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")

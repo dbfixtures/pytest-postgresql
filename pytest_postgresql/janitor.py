@@ -56,26 +56,84 @@ def _loader_debug_name(loader: object) -> str:
     return type(loader).__name__
 
 
+def _connection_info(conn: Any) -> Any:
+    """Return the connection info object, if the connection exposes one."""
+    return getattr(conn, "info", None)
+
+
+def _read_info_attr(info: Any, name: str) -> Any:
+    """Return a connection-info attribute, or None when inspection is unavailable."""
+    if info is None:
+        return None
+    try:
+        value = getattr(info, name)
+    except Exception:
+        logger.debug("Could not read connection info attribute %s", name, exc_info=True)
+        return None
+    logger.debug("Read connection info %s=%r", name, value)
+    return value
+
+
+def _connection_parameters(info: Any) -> dict[str, Any] | None:
+    """Return connection parameters when libpq exposes them."""
+    get_parameters = getattr(info, "get_parameters", None)
+    if not callable(get_parameters):
+        return None
+    try:
+        params = get_parameters()
+    except Exception:
+        logger.debug("Could not read connection parameters for endpoint capture", exc_info=True)
+        return None
+    if isinstance(params, dict):
+        return params
+    logger.debug("Connection parameters were not a mapping: %r", params)
+    return None
+
+
+def _single_libpq_value(value: object) -> str | None:
+    """Return a single libpq value, ignoring comma-separated lists."""
+    if isinstance(value, str) and "," not in value:
+        return value
+    return None
+
+
 def _hostaddr_from_connection(conn: Any) -> str | None:
     """Return the hostaddr libpq used for an open connection, if it is known."""
-    info = getattr(conn, "info", None)
-    get_parameters = getattr(info, "get_parameters", None)
-    if callable(get_parameters):
-        try:
-            params = get_parameters()
-        except Exception:
-            logger.debug("Could not read connection parameters for hostaddr capture", exc_info=True)
-            params = None
-        if isinstance(params, dict):
-            value = params.get("hostaddr")
-            if isinstance(value, str):
-                logger.debug("Captured hostaddr %r from connection parameters", value)
-                return value
-    hostaddr = getattr(info, "hostaddr", None)
-    if isinstance(hostaddr, str):
-        logger.debug("Captured hostaddr %r from connection info", hostaddr)
-        return hostaddr
+    info = _connection_info(conn)
+    inspected = _single_libpq_value(_read_info_attr(info, "hostaddr"))
+    if inspected is not None:
+        logger.debug("Captured hostaddr %r from connection info", inspected)
+        return inspected
+    params = _connection_parameters(info)
+    if params is not None:
+        captured = _single_libpq_value(params.get("hostaddr"))
+        if captured is not None:
+            logger.debug("Captured hostaddr %r from connection parameters", captured)
+            return captured
     logger.debug("Connection did not expose a usable hostaddr")
+    return None
+
+
+def _host_from_connection(conn: Any) -> str | None:
+    """Return the host libpq used for an open connection, if it is a single value."""
+    host = _single_libpq_value(_read_info_attr(_connection_info(conn), "host"))
+    if host:
+        logger.debug("Captured host %r from connection info", host)
+        return host
+    logger.debug("Connection did not expose a usable host")
+    return None
+
+
+def _port_from_connection(conn: Any) -> int | None:
+    """Return the port libpq used for an open connection, if it is known."""
+    port = _read_info_attr(_connection_info(conn), "port")
+    if isinstance(port, int):
+        logger.debug("Captured port %s from connection info", port)
+        return port
+    if isinstance(port, str) and port.isdigit():
+        logger.debug("Captured port %s from connection info", port)
+        return int(port)
+    logger.debug("Connection did not expose a usable port")
     return None
 
 
@@ -244,6 +302,8 @@ class BaseDatabaseJanitor:
         self.host = host
         self.hostaddr = hostaddr
         self.connected_hostaddr: str | None = None
+        self.connected_host: str | None = None
+        self.connected_port: int | None = None
         self.port = port
         self.dbname = dbname
         self.template_dbname = template_dbname
@@ -284,13 +344,25 @@ class BaseDatabaseJanitor:
             connect_kwargs["hostaddr"] = self.hostaddr
         return connect_kwargs
 
-    def _remember_connected_hostaddr(self, conn: Any) -> None:
-        """Record the hostaddr used by a successful admin connection."""
-        resolved = _hostaddr_from_connection(conn)
-        if resolved is None:
+    def _remember_connected_endpoint(self, conn: Any) -> None:
+        """Record the host, port, and hostaddr used by a successful admin connection."""
+        try:
+            host = _host_from_connection(conn)
+            port = _port_from_connection(conn)
+            hostaddr = _hostaddr_from_connection(conn)
+        except Exception:
+            logger.debug("Could not record the connected endpoint", exc_info=True)
             return
-        self.connected_hostaddr = resolved
-        logger.debug("Recorded connected hostaddr %r", resolved)
+        if host is not None:
+            self.connected_host = host
+            logger.debug("Recorded connected host %r", host)
+        if port is not None:
+            self.connected_port = port
+            logger.debug("Recorded connected port %s", port)
+        if hostaddr is None:
+            return
+        self.connected_hostaddr = hostaddr
+        logger.debug("Recorded connected hostaddr %r", hostaddr)
 
     def _loader_kwargs(self, load: Callable | str | Path) -> dict[str, Any]:
         """Return loader connection arguments shared by built-in and custom loaders."""
@@ -430,16 +502,18 @@ class DatabaseJanitor(BaseDatabaseJanitor):
             return cast("psycopg.Connection", psycopg_mod.connect(**self._connect_kwargs(dbname)))
 
         conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError)
-        self._remember_connected_hostaddr(conn)
-        if self.isolation_level is not None:
-            conn.isolation_level = self.isolation_level
-        # We must not run a transaction since we create a database.
-        conn.autocommit = True
-        cur = conn.cursor()
+        cur: psycopg.Cursor | None = None
         try:
+            self._remember_connected_endpoint(conn)
+            if self.isolation_level is not None:
+                conn.isolation_level = self.isolation_level
+            # We must not run a transaction since we create a database.
+            conn.autocommit = True
+            cur = conn.cursor()
             yield cur
         finally:
-            cur.close()
+            if cur is not None:
+                cur.close()
             conn.close()
 
     def __enter__(self) -> Self:
@@ -550,8 +624,8 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
         conn = await retry_async(
             connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError
         )
-        self._remember_connected_hostaddr(conn)
         try:
+            self._remember_connected_endpoint(conn)
             if self.isolation_level is not None:
                 await conn.set_isolation_level(self.isolation_level)
             await conn.set_autocommit(value=True)
