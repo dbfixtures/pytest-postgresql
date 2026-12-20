@@ -2093,6 +2093,43 @@ def test_postgresql_noproc_does_not_freeze_hostaddr_against_unresolved_host_list
     assert janitor_mock.hostaddr is None
 
 
+def test_postgresql_noproc_keeps_host_list_when_connected_hostaddr_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Keep the original host list when setup cannot inspect the selected address."""
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._user_service_file", lambda: tmp_path / "missing.conf")
+    _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    janitor_mock.host = "127.0.0.1,127.0.0.2"
+    janitor_mock.port = 5432
+    janitor_mock.hostaddr = None
+    janitor_mock.connected_host = "127.0.0.1"
+    janitor_mock.connected_port = 5432
+    janitor_mock.connected_hostaddr = None
+    fixture_func = postgresql_noproc(host="127.0.0.1,127.0.0.2", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock),
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="127.0.0.1,127.0.0.2", port=5432)
+        generator = raw_func(MagicMock())
+        noop_exec = next(generator)
+        next(generator, None)
+
+    assert noop_exec.host == "127.0.0.1,127.0.0.2"
+    assert noop_exec.port == 5432
+    assert noop_exec.hostaddr is None
+    assert janitor_mock.host == "127.0.0.1,127.0.0.2"
+    assert janitor_mock.port == 5432
+    assert janitor_mock.hostaddr is None
+
+
 def test_postgresql_noproc_leaves_ldap_service_unresolved(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

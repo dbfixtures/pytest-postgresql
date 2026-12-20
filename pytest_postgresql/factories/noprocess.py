@@ -469,12 +469,16 @@ def _adopt_connected_hostaddr(
     """Freeze the address libpq used when setup could not resolve PGSERVICE."""
     if hostaddr is not None:
         return hostaddr
-    _adopt_connected_host(janitor, noop_exec)
-    _adopt_connected_port(janitor, noop_exec)
     resolved = getattr(janitor, "connected_hostaddr", None)
     if not isinstance(resolved, str):
-        logger.debug("Janitor has no connected hostaddr to freeze; leaving %r", hostaddr)
+        logger.debug(
+            "Janitor has no connected hostaddr to freeze; keeping host %r and port %r",
+            janitor.host,
+            janitor.port,
+        )
         return hostaddr
+    _adopt_connected_host(janitor, noop_exec)
+    _adopt_connected_port(janitor, noop_exec)
     current_host = str(getattr(janitor, "host", "") or "")
     if "," in current_host:
         logger.debug(
