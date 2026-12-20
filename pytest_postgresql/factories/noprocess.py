@@ -48,7 +48,10 @@ _PROBE_CONNECT_TIMEOUT = 2
 _LIBPQ_HOME_ENV_VERSION = 150000
 _CSIDL_APPDATA = 26
 _MAX_PATH = 260
-_TIMEOUT_MARKER = "connection timeout expired"
+_TIMEOUT_MARKERS = (
+    "connection timeout expired",
+    "timeout expired",
+)
 _MULTI_ATTEMPT_HEADER = "multiple connection attempts failed. all failures were:"
 _UNREACHABLE_MARKERS = (
     "failed to resolve host",
@@ -348,7 +351,11 @@ def _probe_attempt_messages(exc: BaseException) -> list[str]:
 
 def _attempt_timed_out(message: str) -> bool:
     """Return whether one connection attempt ended with a client timeout."""
-    return _TIMEOUT_MARKER in message.lower()
+    lowered = message.lower()
+    timed_out = any(marker in lowered for marker in _TIMEOUT_MARKERS)
+    if timed_out:
+        logger.debug("Connection attempt timed out: %s", message)
+    return timed_out
 
 
 def _attempt_unreachable(message: str) -> bool:

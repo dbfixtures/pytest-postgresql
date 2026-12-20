@@ -2982,6 +2982,7 @@ def test_postgres_available_treats_server_errors_as_reachable(monkeypatch: pytes
     assert _server_unreachable(auth_error) is False
     assert _server_unreachable(auth_error_without_sqlstate) is False
     assert _server_unreachable(psycopg.OperationalError("connection timeout expired")) is False
+    assert _server_unreachable(psycopg.OperationalError("timeout expired")) is False
     assert _server_unreachable(psycopg.OperationalError("failed to resolve host 'missing.invalid'")) is True
     mixed_error = psycopg.OperationalError(
         "connection refused\n"
@@ -3070,11 +3071,15 @@ def test_postgresql_noproc_ignores_timeout_when_follow_up_probe_times_out(
     janitor_mock.drop.assert_called_once()
 
 
-def test_postgres_available_treats_timeout_as_unconfirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("message", ["connection timeout expired", "timeout expired"])
+def test_postgres_available_treats_timeout_as_unconfirmed(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+) -> None:
     """A short probe timeout still allows cleanup, but does not confirm the server answered."""
     fake_psycopg = MagicMock()
     fake_psycopg.Error = psycopg.Error
-    fake_psycopg.connect.side_effect = psycopg.OperationalError("connection timeout expired")
+    fake_psycopg.connect.side_effect = psycopg.OperationalError(message)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess._psycopg", lambda: fake_psycopg)
     assert _postgres_available("127.0.0.1", 5432) is True
     assert _postgres_confirmed_reachable("127.0.0.1", 5432) is False
