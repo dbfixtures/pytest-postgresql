@@ -111,13 +111,13 @@ def _unix_service_home() -> Path | None:
     if version < _LIBPQ_HOME_ENV_VERSION:
         logger.debug("libpq %s uses the passwd home directory for service files", version)
         return _unix_passwd_home()
-    try:
-        home = Path.home()
-    except RuntimeError:
-        logger.debug("Home directory is unavailable; skipping the Unix per-user PostgreSQL service file")
-        return None
-    logger.debug("Using home directory %s for the per-user PostgreSQL service file", home)
-    return home
+    home_env = os.environ.get("HOME")
+    if home_env:
+        home = Path(home_env)
+        logger.debug("Using HOME %s for the per-user PostgreSQL service file", home)
+        return home
+    logger.debug("HOME is unset or empty; using the effective user's passwd home")
+    return _unix_passwd_home()
 
 
 def _windows_appdata_dir() -> Path | None:

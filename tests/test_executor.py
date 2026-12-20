@@ -2319,7 +2319,8 @@ def test_user_service_file_lookup_matches_libpq(
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
     monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
-    assert _user_service_file() == Path.home() / ".pg_service.conf"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert _user_service_file() == tmp_path / ".pg_service.conf"
 
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Windows")
     monkeypatch.setattr(
@@ -2337,15 +2338,12 @@ def test_user_service_file_lookup_matches_libpq(
 
 
 def test_user_service_file_skips_missing_home_directory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unix service lookup continues when the home directory cannot be resolved."""
+    """Unix service lookup continues when HOME and the passwd home are unavailable."""
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
     monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
-
-    def _missing_home() -> Path:
-        raise RuntimeError("Could not determine home directory.")
-
-    monkeypatch.setattr("pytest_postgresql.factories.noprocess.Path.home", _missing_home)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._unix_passwd_home", lambda: None)
     assert _user_service_file() is None
 
 
@@ -2353,20 +2351,17 @@ def test_postgresql_noproc_reads_system_service_when_home_is_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """PGSYSCONFDIR still supplies the service hostaddr when Path.home() fails."""
+    """PGSYSCONFDIR still supplies the service hostaddr when HOME and passwd home are unavailable."""
     system_dir = tmp_path / "sysconf"
     system_dir.mkdir()
     (system_dir / "pg_service.conf").write_text("[pytestpostgresql]\nhostaddr=127.0.0.2\n", encoding="utf-8")
     monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
     monkeypatch.setenv("PGSYSCONFDIR", str(system_dir))
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
     monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
-
-    def _missing_home() -> Path:
-        raise RuntimeError("Could not determine home directory.")
-
-    monkeypatch.setattr("pytest_postgresql.factories.noprocess.Path.home", _missing_home)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._unix_passwd_home", lambda: None)
     fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
     janitor_mock = MagicMock()
     janitor_mock.init = MagicMock()
@@ -2475,6 +2470,21 @@ def test_user_service_file_uses_passwd_home_for_libpq_14(
     monkeypatch.setenv("HOME", str(env_home))
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
     monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 140000)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._unix_passwd_home", lambda: passwd_home)
+    assert _user_service_file() == passwd_home / ".pg_service.conf"
+
+
+def test_user_service_file_uses_passwd_home_when_home_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Libpq 15+ treats an empty HOME as unset and uses the passwd home."""
+    passwd_home = tmp_path / "passwd-home"
+    passwd_home.mkdir()
+    monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess._unix_passwd_home", lambda: passwd_home)
     assert _user_service_file() == passwd_home / ".pg_service.conf"
 
