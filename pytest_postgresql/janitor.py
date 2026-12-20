@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import logging
 import sys
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator
@@ -34,11 +35,33 @@ DatabaseJanitorType = TypeVar("DatabaseJanitorType", bound="DatabaseJanitor")
 AsyncDatabaseJanitorType = TypeVar("AsyncDatabaseJanitorType", bound="AsyncDatabaseJanitor")
 DatabaseCreationStrategy = Literal["WAL_LOG", "FILE_COPY"]
 FileCopyMethod = Literal["copy", "clone"]
+logger = logging.getLogger(__name__)
 
 
 def _psycopg() -> Any:
     """Return psycopg, honouring replacements of ``janitor.psycopg``."""
     return importlib.import_module(__name__).psycopg
+
+
+def _callable_accepts_keyword(loader: Callable[..., Any], name: str) -> bool:
+    """Return whether ``loader`` can receive ``name`` as a keyword argument."""
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        logger.debug("Could not inspect loader %r for keyword %s", loader, name)
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            logger.debug("Loader %r accepts **kwargs, including %s", loader, name)
+            return True
+        if parameter.name == name and parameter.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }:
+            logger.debug("Loader %r accepts keyword %s", loader, name)
+            return True
+    logger.debug("Loader %r does not accept keyword %s", loader, name)
+    return False
 
 
 def _psycopg_sql() -> Any:
@@ -171,16 +194,27 @@ class BaseDatabaseJanitor:
         return loader_kwargs
 
     def _loader_kwargs_for(self, load: Callable | str | Path, loader: Callable[..., Any]) -> dict[str, Any]:
-        """Return loader arguments, adding hostaddr only for the built-in SQL loaders."""
+        """Return loader arguments, adding hostaddr when the loader can accept it."""
         loader_kwargs = self._loader_kwargs(load)
         loader_func = getattr(loader, "func", loader)
         bound_keywords = getattr(loader, "keywords", None) or {}
-        if (
-            self.hostaddr is not None
-            and "hostaddr" not in bound_keywords
-            and (loader_func is sql_loader or loader_func is sql_async)
-        ):
+        if self.hostaddr is None or "hostaddr" in bound_keywords:
+            logger.debug(
+                "Leaving loader hostaddr unchanged for %r (janitor hostaddr=%r, bound=%s)",
+                loader,
+                self.hostaddr,
+                "hostaddr" in bound_keywords,
+            )
+            return loader_kwargs
+        builtin_sql = loader_func is sql_loader or loader_func is sql_async
+        if builtin_sql or _callable_accepts_keyword(loader, "hostaddr"):
+            logger.debug("Passing janitor hostaddr %r to loader %r", self.hostaddr, loader)
             loader_kwargs["hostaddr"] = self.hostaddr
+            return loader_kwargs
+        logger.debug(
+            "Loader %r cannot receive hostaddr; leaving address selection to the loader",
+            loader,
+        )
         return loader_kwargs
 
     def _build_create_database_sql(self) -> sql.Composed:

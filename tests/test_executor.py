@@ -2514,10 +2514,13 @@ def test_postgres_available_treats_server_errors_as_reachable(monkeypatch: pytes
 
 
 def test_postgres_available_honours_pgservice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The probe uses libpq, so a service definition can supply the reachable address."""
+    """The probe leaves host selection to libpq so PGSERVICE can supply the address."""
     monkeypatch.setenv("PGSERVICE", "pytest-postgresql")
     fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
     assert _postgres_available("no-such-host.invalid", 5432) is True
+    connect_kwargs = fake_psycopg.connect.call_args.kwargs
+    assert connect_kwargs["host"] == "no-such-host.invalid"
+    assert "hostaddr" not in connect_kwargs
     fake_psycopg.connect.assert_called_once()
 
 

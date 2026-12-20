@@ -365,6 +365,7 @@ def test_janitor_load_accepts_unhashable_callable() -> None:
         "dbname": "database_name",
         "password": None,
         "autocommit": False,
+        "hostaddr": "",
     }
 
 
@@ -395,7 +396,99 @@ async def test_async_janitor_load_accepts_unhashable_callable() -> None:
         "dbname": "database_name",
         "password": None,
         "autocommit": False,
+        "hostaddr": "",
     }
+
+
+def test_janitor_kwargs_loader_receives_captured_hostaddr() -> None:
+    """A custom loader that accepts **kwargs receives the janitor hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(**kwargs: object) -> None:
+        received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(loader)
+    assert received["hostaddr"] == "127.0.0.1"
+
+
+def test_janitor_strict_loader_does_not_receive_hostaddr() -> None:
+    """A custom loader with a fixed signature is not given an unexpected hostaddr keyword."""
+    received: dict[str, object] = {}
+
+    def loader(
+        host: str,
+        port: str,
+        user: str,
+        dbname: str,
+        password: str | None,
+        *,
+        autocommit: bool,
+    ) -> None:
+        received.update(
+            {
+                "host": host,
+                "port": port,
+                "user": user,
+                "dbname": dbname,
+                "password": password,
+                "autocommit": autocommit,
+            }
+        )
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(loader)
+    assert "hostaddr" not in received
+    assert received["host"] == "database.invalid"
+
+
+def test_janitor_partial_custom_loader_keeps_bound_hostaddr() -> None:
+    """A partial custom loader keeps an explicitly bound hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(**kwargs: object) -> None:
+        received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(loader, hostaddr="10.0.0.9"))
+    assert received["hostaddr"] == "10.0.0.9"
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_kwargs_loader_receives_captured_hostaddr() -> None:
+    """An async custom loader that accepts **kwargs receives the janitor hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(**kwargs: object) -> None:
+        received.update(kwargs)
+
+    janitor = AsyncDatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    await janitor.load(loader)
+    assert received["hostaddr"] == "127.0.0.1"
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")
