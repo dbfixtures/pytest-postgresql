@@ -77,7 +77,12 @@ def _user_service_file() -> Path | None:
             logger.debug("APPDATA is unset; skipping the Windows per-user PostgreSQL service file")
             return None
         return Path(appdata) / "postgresql" / ".pg_service.conf"
-    return Path.home() / ".pg_service.conf"
+    try:
+        home = Path.home()
+    except RuntimeError:
+        logger.debug("Home directory is unavailable; skipping the Unix per-user PostgreSQL service file")
+        return None
+    return home / ".pg_service.conf"
 
 
 def _system_service_file() -> Path | None:

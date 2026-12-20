@@ -2316,6 +2316,55 @@ def test_user_service_file_lookup_matches_libpq(
     assert _user_service_file() == configured
 
 
+def test_user_service_file_skips_missing_home_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unix service lookup continues when the home directory cannot be resolved."""
+    monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+
+    def _missing_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.Path.home", _missing_home)
+    assert _user_service_file() is None
+
+
+def test_postgresql_noproc_reads_system_service_when_home_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """PGSYSCONFDIR still supplies the service hostaddr when Path.home() fails."""
+    system_dir = tmp_path / "sysconf"
+    system_dir.mkdir()
+    (system_dir / "pg_service.conf").write_text("[pytestpostgresql]\nhostaddr=127.0.0.2\n", encoding="utf-8")
+    monkeypatch.setenv("PGSERVICE", "pytestpostgresql")
+    monkeypatch.setenv("PGSYSCONFDIR", str(system_dir))
+    monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+
+    def _missing_home() -> Path:
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.Path.home", _missing_home)
+    fake_psycopg = _patch_libpq_probe(monkeypatch, available=True)
+    janitor_mock = MagicMock()
+    janitor_mock.init = MagicMock()
+    janitor_mock.load = MagicMock()
+    janitor_mock.drop = MagicMock()
+    fixture_func = postgresql_noproc(host="database.invalid", port=5432)
+    raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+    with (
+        patch("pytest_postgresql.factories.noprocess.get_config") as get_config_mock,
+        patch("pytest_postgresql.factories.noprocess.DatabaseJanitor", return_value=janitor_mock) as janitor_cls,
+    ):
+        get_config_mock.return_value = _noproc_config_mock(host="database.invalid", port=5432)
+        generator = raw_func(MagicMock())
+        next(generator)
+        next(generator, None)
+
+    assert janitor_cls.call_args.kwargs["hostaddr"] == "127.0.0.2"
+    assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.2"
+
+
 def test_malformed_service_section_stops_hostaddr_scan(tmp_path: Path) -> None:
     """A later line that starts with '[' ends the selected service, matching libpq."""
     service_file = tmp_path / "pg_service.conf"
