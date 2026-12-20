@@ -379,7 +379,7 @@ class BaseDatabaseJanitor:
     def _loader_kwargs_for(self, load: Callable | str | Path, loader: Callable[..., Any]) -> dict[str, Any]:
         """Return loader arguments, adding hostaddr when the loader can accept it."""
         loader_kwargs = self._loader_kwargs(load)
-        loader_func = getattr(loader, "func", loader)
+        loader_func, _positional, _keywords = _unwrap_partial(loader)
         hostaddr_bound = _hostaddr_already_bound(loader)
         if self.hostaddr is None or hostaddr_bound:
             logger.debug(

@@ -16,7 +16,7 @@ from psycopg import AsyncCursor
 from pytest_postgresql.executors import PostgreSQLExecutor
 from pytest_postgresql.factories.noprocess import xdistify_dbname
 from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseJanitor
-from pytest_postgresql.loader import sql
+from pytest_postgresql.loader import sql, sql_async
 
 TEST_SQL_FILE = Path(__file__).resolve().parent / "test_sql" / "test.sql"
 
@@ -510,6 +510,47 @@ def test_janitor_strict_loader_does_not_receive_hostaddr() -> None:
     assert received["host"] == "database.invalid"
 
 
+def test_janitor_callable_with_func_attribute_does_not_receive_hostaddr() -> None:
+    """A custom callable that stores sql_loader on .func still uses its own signature."""
+    received: dict[str, object] = {}
+
+    class Loader:
+        def __init__(self) -> None:
+            self.func = sql
+
+        def __call__(
+            self,
+            host: str,
+            port: str,
+            user: str,
+            dbname: str,
+            password: str | None,
+            *,
+            autocommit: bool,
+        ) -> None:
+            received.update(
+                {
+                    "host": host,
+                    "port": port,
+                    "user": user,
+                    "dbname": dbname,
+                    "password": password,
+                    "autocommit": autocommit,
+                }
+            )
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    janitor.load(Loader())
+    assert "hostaddr" not in received
+    assert received["host"] == "database.invalid"
+
+
 def test_janitor_partial_custom_loader_keeps_bound_hostaddr() -> None:
     """A partial custom loader keeps an explicitly bound hostaddr."""
     received: dict[str, object] = {}
@@ -631,6 +672,48 @@ async def test_async_janitor_kwargs_loader_receives_captured_hostaddr() -> None:
     )
     await janitor.load(loader)
     assert received["hostaddr"] == "127.0.0.1"
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_callable_with_func_attribute_does_not_receive_hostaddr() -> None:
+    """An async custom callable that stores sql_async on .func still uses its own signature."""
+    received: dict[str, object] = {}
+
+    class Loader:
+        def __init__(self) -> None:
+            self.func = sql_async
+
+        def __call__(
+            self,
+            host: str,
+            port: str,
+            user: str,
+            dbname: str,
+            password: str | None,
+            *,
+            autocommit: bool,
+        ) -> None:
+            received.update(
+                {
+                    "host": host,
+                    "port": port,
+                    "user": user,
+                    "dbname": dbname,
+                    "password": password,
+                    "autocommit": autocommit,
+                }
+            )
+
+    janitor = AsyncDatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    await janitor.load(Loader())
+    assert "hostaddr" not in received
+    assert received["host"] == "database.invalid"
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")
