@@ -131,12 +131,19 @@ def _scan_service_lines(lines: list[str], service_name: str) -> tuple[bool, str 
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        section_name = _service_section_name(line)
-        if section_name is not None:
+        if line.startswith("["):
             if found:
+                logger.debug("Stopping PostgreSQL service scan at section start %r", line)
                 break
+            section_name = _service_section_name(line)
             in_section = section_name == service_name
             found = in_section
+            logger.debug(
+                "PostgreSQL service scan section %r matched=%s for %s",
+                section_name,
+                in_section,
+                service_name,
+            )
             continue
         if not in_section:
             continue

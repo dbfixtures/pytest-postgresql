@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
@@ -48,6 +48,27 @@ def _clear_libpq_address_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PGSERVICE", raising=False)
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
     monkeypatch.delenv("PGSYSCONFDIR", raising=False)
+
+
+class _FailingPortLock:
+    """Port-lock handle whose write fails after exclusive creation."""
+
+    def __init__(self, handle: Any) -> None:
+        """Wrap an already created lock-file handle."""
+        self._handle = handle
+
+    def write(self, _data: str) -> int:
+        """Fail the lock-file write."""
+        raise OSError("disk full")
+
+    def __enter__(self) -> Self:
+        """Enter the wrapped lock-file context."""
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the wrapped lock-file handle."""
+        self._handle.__exit__(*args)
 
 
 class _ProbeConnection:
@@ -2295,6 +2316,16 @@ def test_user_service_file_lookup_matches_libpq(
     assert _user_service_file() == configured
 
 
+def test_malformed_service_section_stops_hostaddr_scan(tmp_path: Path) -> None:
+    """A later line that starts with '[' ends the selected service, matching libpq."""
+    service_file = tmp_path / "pg_service.conf"
+    service_file.write_text(
+        "[pytestpostgresql]\nhost=127.0.0.1\n[unused\nhostaddr=127.0.0.2\n",
+        encoding="utf-8",
+    )
+    assert _hostaddr_from_service_file(service_file, "pytestpostgresql") == (True, None)
+
+
 def test_unreadable_service_file_is_treated_as_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -2953,6 +2984,46 @@ def test_acquire_port_lock_rejects_a_repeated_port(tmp_path: Path) -> None:
         _acquire_port_lock(None, config, tmp_path)
 
 
+def test_acquire_port_lock_removes_owned_sentinel_when_write_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed lock-file write removes the sentinel created by this attempt."""
+    config = MagicMock()
+    config.port_search_count = 1
+    original_open = Path.open
+
+    def _failing_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = original_open(self, mode, *args, **kwargs)
+        if mode == "x" and self.name.endswith(".port"):
+            return _FailingPortLock(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", _failing_open)
+    with (
+        patch("pytest_postgresql.factories.process._pg_port", return_value=2345),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        _acquire_port_lock(None, config, tmp_path)
+
+    assert not (tmp_path / "postgresql-2345.port").exists()
+
+
+def test_acquire_port_lock_keeps_foreign_sentinel_when_create_fails(tmp_path: Path) -> None:
+    """Exclusive creation must not delete a lock file owned by another process."""
+    config = MagicMock()
+    config.port_search_count = 0
+    foreign_lock = tmp_path / "postgresql-2345.port"
+    foreign_lock.write_text("pg_port 2345\n", encoding="utf-8")
+    with (
+        patch("pytest_postgresql.factories.process._pg_port", return_value=2345),
+        pytest.raises(PortForException, match="already"),
+    ):
+        _acquire_port_lock(None, config, tmp_path)
+
+    assert foreign_lock.read_text(encoding="utf-8") == "pg_port 2345\n"
+
+
 def test_cleanup_helpers_log_and_continue_after_failures(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """Cleanup keeps going when stop, directory removal, or log deletion fails."""
     executor = MagicMock()
@@ -3393,8 +3464,9 @@ def test_prepare_dir_uses_flat_temp_datadir_on_windows(tmp_path: Path) -> None:
     assert not datadir.exists()
 
 
-def test_init_directory_appends_freebsd_trust_rule(tmp_path: Path) -> None:
-    """FreeBSD appends a TCP trust rule after initdb creates pg_hba.conf."""
+@pytest.mark.parametrize("platform_name", ["Linux", "FreeBSD"])
+def test_init_directory_keeps_initdb_pg_hba(tmp_path: Path, platform_name: str) -> None:
+    """Initialisation keeps the pg_hba.conf written by initdb, including on FreeBSD."""
     datadir = tmp_path / "data"
     executor = _minimal_executor(str(datadir))
 
@@ -3405,28 +3477,9 @@ def test_init_directory_appends_freebsd_trust_rule(tmp_path: Path) -> None:
     with (
         patch.object(executor, "clean_directory"),
         patch.object(executor, "_run_initdb", side_effect=_fake_initdb),
-        patch("pytest_postgresql.executors.proc.platform.system", return_value="FreeBSD"),
-    ):
-        executor.init_directory()
-
-    assert (datadir / "pg_hba.conf").read_text(encoding="utf-8").endswith("host all all 0.0.0.0/0 trust\n")
-    assert executor._directory_initialised is True
-
-
-def test_init_directory_leaves_pg_hba_unchanged_outside_freebsd(tmp_path: Path) -> None:
-    """Non-FreeBSD initialisation keeps the pg_hba.conf written by initdb."""
-    datadir = tmp_path / "data"
-    executor = _minimal_executor(str(datadir))
-
-    def _fake_initdb(*_args: object, **_kwargs: object) -> None:
-        datadir.mkdir()
-        (datadir / "pg_hba.conf").write_text("# default\n", encoding="utf-8")
-
-    with (
-        patch.object(executor, "clean_directory"),
-        patch.object(executor, "_run_initdb", side_effect=_fake_initdb),
-        patch("pytest_postgresql.executors.proc.platform.system", return_value="Linux"),
+        patch("pytest_postgresql.executors.proc.platform.system", return_value=platform_name),
     ):
         executor.init_directory()
 
     assert (datadir / "pg_hba.conf").read_text(encoding="utf-8") == "# default\n"
+    assert executor._directory_initialised is True

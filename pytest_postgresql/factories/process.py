@@ -106,6 +106,31 @@ def _port_directory(request: pytest.FixtureRequest, tmp_path_factory: pytest.Tem
     return port_path
 
 
+def _remove_incomplete_port_sentinel(candidate_port_file: Path) -> None:
+    """Delete a lock file created by this attempt after a later write failure."""
+    try:
+        candidate_port_file.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Failed to remove incomplete PostgreSQL port lock %s", candidate_port_file)
+
+
+def _write_port_sentinel(candidate_port_file: Path, pg_port: int) -> None:
+    """Create an exclusive port lock file and remove it if writing fails."""
+    created_sentinel = False
+    try:
+        with candidate_port_file.open("x") as port_file:
+            created_sentinel = True
+            port_file.write(f"pg_port {pg_port}\n")
+    except FileExistsError:
+        raise
+    except OSError:
+        if created_sentinel:
+            logger.exception("Failed to write PostgreSQL port lock %s", candidate_port_file)
+            _remove_incomplete_port_sentinel(candidate_port_file)
+        raise
+    logger.debug("Created PostgreSQL port lock %s", candidate_port_file)
+
+
 def _acquire_port_lock(
     port: PortType | None,
     config: PostgreSQLConfig,
@@ -124,8 +149,7 @@ def _acquire_port_lock(
                     f"{candidate_port_file} is already used."
                 )
             used_ports.add(pg_port)
-            with candidate_port_file.open("x") as port_file:
-                port_file.write(f"pg_port {pg_port}\n")
+            _write_port_sentinel(candidate_port_file, pg_port)
             return pg_port, candidate_port_file
         except FileExistsError:
             if attempts >= config.port_search_count:
