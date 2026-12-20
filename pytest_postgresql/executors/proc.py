@@ -37,6 +37,22 @@ from packaging.version import parse
 from pytest_postgresql.exceptions import ExecutableMissingException, PostgreSQLUnsupported
 
 logger = logging.getLogger(__name__)
+_PG_VERSION_FILE = "PG_VERSION"
+
+
+def _datadir_is_incomplete(datadir: str) -> bool:
+    """Return True when the directory cannot be a live PostgreSQL cluster."""
+    version_file = Path(datadir) / _PG_VERSION_FILE
+    try:
+        version_file.stat()
+    except FileNotFoundError:
+        logger.debug("PostgreSQL datadir %s has no %s; treating it as incomplete", datadir, _PG_VERSION_FILE)
+        return True
+    except OSError:
+        logger.exception("Could not inspect %s in %s", _PG_VERSION_FILE, datadir)
+        return False
+    return False
+
 
 _LOCALE = "C.UTF-8"
 
@@ -240,7 +256,8 @@ class PostgreSQLExecutor(TCPExecutor):
         if not os.path.isdir(self.datadir):
             self._directory_initialised = False
             return
-        if self.running_state() is not False:
+        state = self.running_state()
+        if state is True or (state is None and not _datadir_is_incomplete(self.datadir)):
             logger.warning(
                 "Skipping removal of %s because PostgreSQL is still running or its status is unknown",
                 self.datadir,

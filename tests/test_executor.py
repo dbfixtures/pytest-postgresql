@@ -231,6 +231,7 @@ def test_clean_directory_skips_removal_when_status_is_unknown(tmp_path: Path) ->
     """Unknown pg_ctl status must not delete a data directory that may still be live."""
     datadir = tmp_path / "data"
     datadir.mkdir()
+    (datadir / "PG_VERSION").write_text("16\n", encoding="utf-8")
     executor = _minimal_executor(str(datadir))
     executor._directory_initialised = True
 
@@ -243,6 +244,21 @@ def test_clean_directory_skips_removal_when_status_is_unknown(tmp_path: Path) ->
     rmtree_mock.assert_not_called()
     assert datadir.is_dir()
     assert executor._directory_initialised is True
+
+
+def test_clean_directory_removes_incomplete_datadir_when_status_is_unknown(tmp_path: Path) -> None:
+    """An incomplete data directory can be replaced even when pg_ctl status is unknown."""
+    datadir = tmp_path / "data"
+    datadir.mkdir()
+    (datadir / "postgresql.conf").write_text("# leftover\n", encoding="utf-8")
+    executor = _minimal_executor(str(datadir))
+    executor._directory_initialised = True
+
+    with patch.object(executor, "running_state", return_value=None):
+        executor.clean_directory()
+
+    assert not datadir.exists()
+    assert executor._directory_initialised is False
 
 
 def test_init_directory_logs_password_file_cleanup_failure(
@@ -2299,16 +2315,20 @@ def test_user_service_file_lookup_matches_libpq(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Per-user service file lookup follows PGSERVICEFILE, Windows APPDATA, and Unix home."""
+    """Per-user service file lookup follows PGSERVICEFILE and the loaded libpq directory rules."""
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
     assert _user_service_file() == Path.home() / ".pg_service.conf"
 
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Windows")
-    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr(
+        "pytest_postgresql.factories.noprocess._windows_appdata_dir",
+        lambda: tmp_path,
+    )
     assert _user_service_file() == tmp_path / "postgresql" / ".pg_service.conf"
 
-    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._windows_appdata_dir", lambda: None)
     assert _user_service_file() is None
 
     configured = tmp_path / "custom.conf"
@@ -2320,6 +2340,7 @@ def test_user_service_file_skips_missing_home_directory(monkeypatch: pytest.Monk
     """Unix service lookup continues when the home directory cannot be resolved."""
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
 
     def _missing_home() -> Path:
         raise RuntimeError("Could not determine home directory.")
@@ -2340,6 +2361,7 @@ def test_postgresql_noproc_reads_system_service_when_home_is_unavailable(
     monkeypatch.setenv("PGSYSCONFDIR", str(system_dir))
     monkeypatch.delenv("PGSERVICEFILE", raising=False)
     monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 180000)
 
     def _missing_home() -> Path:
         raise RuntimeError("Could not determine home directory.")
@@ -2363,6 +2385,23 @@ def test_postgresql_noproc_reads_system_service_when_home_is_unavailable(
 
     assert janitor_cls.call_args.kwargs["hostaddr"] == "127.0.0.2"
     assert fake_psycopg.connect.call_args.kwargs["hostaddr"] == "127.0.0.2"
+
+
+def test_user_service_file_uses_passwd_home_for_libpq_14(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Libpq 14 ignores HOME and reads the per-user service file from the passwd home."""
+    passwd_home = tmp_path / "passwd-home"
+    env_home = tmp_path / "env-home"
+    passwd_home.mkdir()
+    env_home.mkdir()
+    monkeypatch.delenv("PGSERVICEFILE", raising=False)
+    monkeypatch.setenv("HOME", str(env_home))
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess.platform.system", lambda: "Linux")
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._libpq_version", lambda: 140000)
+    monkeypatch.setattr("pytest_postgresql.factories.noprocess._unix_passwd_home", lambda: passwd_home)
+    assert _user_service_file() == passwd_home / ".pg_service.conf"
 
 
 def test_malformed_service_section_stops_hostaddr_scan(tmp_path: Path) -> None:

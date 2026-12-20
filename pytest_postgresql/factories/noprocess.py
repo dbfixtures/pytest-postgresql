@@ -17,6 +17,7 @@
 # along with pytest-postgresql.  If not, see <http://www.gnu.org/licenses/>.
 """Fixture factory for existing postgresql server."""
 
+import ctypes
 import importlib
 import logging
 import os
@@ -26,6 +27,11 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import pwd
+except ImportError:  # pwd is unavailable on Windows
+    pwd = None  # type: ignore[assignment]
 
 import pytest
 
@@ -39,6 +45,9 @@ logger = logging.getLogger(__name__)
 _STANDALONE_PROBE_ATTEMPTS = 3
 _STANDALONE_PROBE_DELAY_SECONDS = 1.0
 _PROBE_CONNECT_TIMEOUT = 2
+_LIBPQ_HOME_ENV_VERSION = 150000
+_CSIDL_APPDATA = 26
+_MAX_PATH = 260
 _TIMEOUT_MARKER = "connection timeout expired"
 _MULTI_ATTEMPT_HEADER = "multiple connection attempts failed. all failures were:"
 _UNREACHABLE_MARKERS = (
@@ -66,21 +75,76 @@ def _psycopg() -> Any:
     return importlib.import_module("psycopg")
 
 
+def _libpq_version() -> int | None:
+    """Return the loaded libpq version, or None when it cannot be read."""
+    try:
+        version = int(importlib.import_module("psycopg").pq.version())
+    except Exception:
+        logger.debug("Could not read the loaded libpq version for service-file lookup", exc_info=True)
+        return None
+    logger.debug("Loaded libpq version %s for service-file lookup", version)
+    return version
+
+
+def _unix_passwd_home() -> Path | None:
+    """Return the effective user's passwd home directory."""
+    geteuid = getattr(os, "geteuid", None)
+    getpwuid = getattr(pwd, "getpwuid", None)
+    if not callable(geteuid) or not callable(getpwuid):
+        logger.debug("Unix passwd home lookup is unavailable on this interpreter")
+        return None
+    try:
+        home = Path(getpwuid(geteuid()).pw_dir)
+    except KeyError:
+        logger.debug("Effective user has no passwd entry; skipping the Unix per-user service file")
+        return None
+    logger.debug("Using Unix passwd home %s for the per-user PostgreSQL service file", home)
+    return home
+
+
+def _unix_service_home() -> Path | None:
+    """Return the home directory libpq uses for the per-user service file."""
+    version = _libpq_version()
+    if version is None:
+        logger.debug("libpq version is unknown; leaving Unix service-file lookup to libpq")
+        return None
+    if version < _LIBPQ_HOME_ENV_VERSION:
+        logger.debug("libpq %s uses the passwd home directory for service files", version)
+        return _unix_passwd_home()
+    try:
+        home = Path.home()
+    except RuntimeError:
+        logger.debug("Home directory is unavailable; skipping the Unix per-user PostgreSQL service file")
+        return None
+    logger.debug("Using home directory %s for the per-user PostgreSQL service file", home)
+    return home
+
+
+def _windows_appdata_dir() -> Path | None:
+    """Return the Windows APPDATA folder using the same shell lookup as libpq."""
+    buffer = ctypes.create_unicode_buffer(_MAX_PATH)
+    result = ctypes.windll.shell32.SHGetFolderPathW(None, _CSIDL_APPDATA, None, 0, buffer)
+    if result != 0 or not buffer.value:
+        logger.debug("Windows APPDATA folder lookup failed with status %s", result)
+        return None
+    appdata = Path(buffer.value)
+    logger.debug("Using Windows APPDATA folder %s for the per-user PostgreSQL service file", appdata)
+    return appdata
+
+
 def _user_service_file() -> Path | None:
     """Return the per-user libpq service file path, matching libpq lookup."""
     configured = os.environ.get("PGSERVICEFILE")
     if configured:
         return Path(configured)
     if platform.system() == "Windows":
-        appdata = os.environ.get("APPDATA")
-        if not appdata:
-            logger.debug("APPDATA is unset; skipping the Windows per-user PostgreSQL service file")
+        appdata = _windows_appdata_dir()
+        if appdata is None:
+            logger.debug("Windows APPDATA is unavailable; skipping the per-user PostgreSQL service file")
             return None
-        return Path(appdata) / "postgresql" / ".pg_service.conf"
-    try:
-        home = Path.home()
-    except RuntimeError:
-        logger.debug("Home directory is unavailable; skipping the Unix per-user PostgreSQL service file")
+        return appdata / "postgresql" / ".pg_service.conf"
+    home = _unix_service_home()
+    if home is None:
         return None
     return home / ".pg_service.conf"
 
