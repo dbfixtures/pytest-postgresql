@@ -14,6 +14,7 @@ import sys
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
+from functools import partial
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
@@ -61,6 +62,67 @@ def _callable_accepts_keyword(loader: Callable[..., Any], name: str) -> bool:
             logger.debug("Loader %r accepts keyword %s", loader, name)
             return True
     logger.debug("Loader %r does not accept keyword %s", loader, name)
+    return False
+
+
+def _unwrap_partial(
+    loader: Callable[..., Any],
+) -> tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]:
+    """Return the underlying callable and the arguments already bound by partials."""
+    layers: list[partial[Any]] = []
+    current: Any = loader
+    while isinstance(current, partial):
+        layers.append(current)
+        current = current.func
+    positional: list[Any] = []
+    keywords: dict[str, Any] = {}
+    for layer in reversed(layers):
+        positional.extend(layer.args)
+        if layer.keywords:
+            keywords.update(layer.keywords)
+    logger.debug(
+        "Unwrapped loader %r to %r with %s positional and keywords %s",
+        loader,
+        current,
+        len(positional),
+        sorted(keywords),
+    )
+    return current, tuple(positional), keywords
+
+
+def _positional_parameter_names(loader: Callable[..., Any]) -> list[str]:
+    """Return positional parameter names for ``loader``, or an empty list if unknown."""
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        logger.debug("Could not inspect loader %r for positional parameters", loader)
+        return []
+    names: list[str] = []
+    for parameter in signature.parameters.values():
+        if parameter.kind in {
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        }:
+            names.append(parameter.name)
+            continue
+        break
+    return names
+
+
+def _hostaddr_already_bound(loader: Callable[..., Any]) -> bool:
+    """Return whether a partial loader already supplies ``hostaddr``."""
+    underlying, positional, keywords = _unwrap_partial(loader)
+    if "hostaddr" in keywords:
+        logger.debug("Loader %r already binds hostaddr as a keyword", loader)
+        return True
+    if not positional:
+        return False
+    positional_names = _positional_parameter_names(underlying)
+    for index in range(min(len(positional), len(positional_names))):
+        if positional_names[index] == "hostaddr":
+            logger.debug("Loader %r already binds hostaddr positionally", loader)
+            return True
+    logger.debug("Loader %r has no bound hostaddr", loader)
     return False
 
 
@@ -197,13 +259,13 @@ class BaseDatabaseJanitor:
         """Return loader arguments, adding hostaddr when the loader can accept it."""
         loader_kwargs = self._loader_kwargs(load)
         loader_func = getattr(loader, "func", loader)
-        bound_keywords = getattr(loader, "keywords", None) or {}
-        if self.hostaddr is None or "hostaddr" in bound_keywords:
+        hostaddr_bound = _hostaddr_already_bound(loader)
+        if self.hostaddr is None or hostaddr_bound:
             logger.debug(
                 "Leaving loader hostaddr unchanged for %r (janitor hostaddr=%r, bound=%s)",
                 loader,
                 self.hostaddr,
-                "hostaddr" in bound_keywords,
+                hostaddr_bound,
             )
             return loader_kwargs
         builtin_sql = loader_func is sql_loader or loader_func is sql_async

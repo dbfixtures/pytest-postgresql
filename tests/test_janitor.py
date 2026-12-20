@@ -472,6 +472,72 @@ def test_janitor_partial_custom_loader_keeps_bound_hostaddr() -> None:
     assert received["hostaddr"] == "10.0.0.9"
 
 
+def test_janitor_partial_custom_loader_keeps_positional_hostaddr() -> None:
+    """A partial that binds hostaddr positionally is not given a second hostaddr."""
+    received: dict[str, object] = {}
+    nested_received: dict[str, object] = {}
+
+    def loader(hostaddr: object, **kwargs: object) -> None:
+        received["hostaddr"] = hostaddr
+        received.update(kwargs)
+
+    def nested_loader(hostaddr: object, **kwargs: object) -> None:
+        nested_received["hostaddr"] = hostaddr
+        nested_received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(loader, "10.0.0.9"))
+    assert received["hostaddr"] == "10.0.0.9"
+    janitor.load(partial(partial(nested_loader, "10.0.0.8")))
+    assert nested_received["hostaddr"] == "10.0.0.8"
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_partial_custom_loader_keeps_positional_hostaddr() -> None:
+    """An async partial that binds hostaddr positionally keeps that address."""
+    received: dict[str, object] = {}
+
+    def loader(hostaddr: object, **kwargs: object) -> None:
+        received["hostaddr"] = hostaddr
+        received.update(kwargs)
+
+    janitor = AsyncDatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    await janitor.load(partial(loader, "10.0.0.9"))
+    assert received["hostaddr"] == "10.0.0.9"
+
+
+def test_janitor_partial_loader_still_receives_hostaddr_when_other_arg_bound() -> None:
+    """A partial that binds a different first argument still receives the janitor hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(name: object, **kwargs: object) -> None:
+        received["name"] = name
+        received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(loader, "seed"))
+    assert received["name"] == "seed"
+    assert received["hostaddr"] == "127.0.0.1"
+
+
 @pytest.mark.asyncio
 async def test_async_janitor_kwargs_loader_receives_captured_hostaddr() -> None:
     """An async custom loader that accepts **kwargs receives the janitor hostaddr."""
