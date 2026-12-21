@@ -38,6 +38,13 @@ Quick Start
 
    You will also need to install ``psycopg`` (version 3). See `its installation instructions <https://www.psycopg.org/psycopg3/docs/basic/install.html>`_.
 
+   Loading the plugin does not import ``psycopg``. Fixtures and other PostgreSQL
+   operations, including ``DatabaseJanitor``, import it when they run. If that
+   import fails because ``libpq`` is missing, pytest still starts: tests that do
+   not use those fixtures run, and a test that requests one errors during fixture
+   setup. Install ``libpq``, or the self-contained extra ``psycopg[binary]``,
+   before using the fixtures.
+
    For async tests with ``psycopg.AsyncConnection``, install the optional async extra:
 
    .. code-block:: sh

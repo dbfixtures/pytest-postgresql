@@ -1,4 +1,8 @@
-"""Loader helper functions."""
+"""Loader helper functions.
+
+psycopg is imported inside the loaders. Importing it here would load libpq while
+pytest loads the plugin and abort unrelated runs when libpq is missing.
+"""
 
 import importlib
 import re
@@ -7,8 +11,6 @@ from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any, LiteralString, cast
-
-import psycopg
 
 aiofiles: ModuleType | None
 try:
@@ -19,6 +21,8 @@ except ImportError:
 
 def sql(sql_filename: Path, **kwargs: Any) -> None:
     """Database loader for sql files."""
+    import psycopg
+
     with psycopg.connect(**kwargs) as db_connection:
         with open(sql_filename) as _fd:
             with db_connection.cursor() as cur:
@@ -36,6 +40,8 @@ async def sql_async(sql_filename: Path, **kwargs: Any) -> None:
         raise ImportError(
             "aiofiles is required for async SQL loading. Install it with: pip install pytest-postgresql[async]"
         )
+
+    import psycopg
 
     async with await psycopg.AsyncConnection.connect(**kwargs) as db_connection:
         async with db_connection.cursor() as cur:

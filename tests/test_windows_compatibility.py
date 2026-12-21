@@ -812,6 +812,11 @@ class TestRunningMethod:
 
             mock_run.return_value = MagicMock(returncode=3)
             assert executor.running() is False
+            assert executor.running_state() is False
+
+            mock_run.return_value = MagicMock(returncode=4)
+            assert executor.running_state() is None
+            assert executor.running() is False
 
     def test_running_datadir_with_spaces_passed_as_argv_element(self) -> None:
         """Test that a datadir with spaces is passed verbatim as an argv element."""
