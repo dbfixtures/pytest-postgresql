@@ -40,7 +40,7 @@ repos:
         args: [--no-progress, --fix]
 
   - repo: https://github.com/tox-dev/pyproject-fmt
-    rev: 6047d757bd7d8cf96bb6abdad75b15edd93f489b  # frozen: v2.31.4
+    rev: 33b740b07329c1bfffaa2831e225b894eb61dccd  # frozen: v2.31.6
     hooks:
       - id: pyproject-fmt
 
