@@ -123,8 +123,7 @@ def test_loop_factory_hook_not_registered_on_non_windows() -> None:
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific loop factory hook")
 def test_pytest_asyncio_loop_factories_on_windows_for_postgresql_async() -> None:
     """Windows configures a selector loop factory for postgresql async tests."""
-    item = _make_item_with_fixtures("postgresql_async")
-    factories = _resolve_windows_loop_factories(item, None)
+    factories = _resolve_windows_loop_factories(None)
 
     assert factories is not None
     assert set(factories) == {"selector"}
@@ -141,7 +140,7 @@ def test_pytest_asyncio_loop_factories_uses_selector_for_unrelated_async_tests()
     item = _make_item_with_fixtures("event_loop")
     assert item_uses_postgresql_async_fixture(item) is False
 
-    factories = _resolve_windows_loop_factories(item, None)
+    factories = _resolve_windows_loop_factories(None)
     assert factories is not None
     assert set(factories) == {"selector"}
     loop = factories["selector"]()
@@ -156,16 +155,15 @@ def test_pytest_asyncio_loop_factories_uses_selector_by_default_on_windows() -> 
     """Windows defaults to selector loops because ProactorEventLoop breaks psycopg."""
     item = _make_item_with_fixtures("postgresql")
     assert item_uses_postgresql_async_fixture(item) is False
-    factories = _resolve_windows_loop_factories(item, None)
+    factories = _resolve_windows_loop_factories(None)
     assert set(factories) == {"selector"}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific loop factory hook")
 def test_pytest_asyncio_loop_factories_preserves_prior_user_factories() -> None:
     """Unrelated asyncio tests keep loop factories from earlier hook implementations."""
-    item = _make_item_with_fixtures("event_loop")
     prior: dict[str, Callable[[], asyncio.AbstractEventLoop]] = {"custom": _windows_selector_event_loop}
-    factories = _resolve_windows_loop_factories(item, prior)
+    factories = _resolve_windows_loop_factories(prior)
     assert factories is prior
 
 
