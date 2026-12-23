@@ -13,4 +13,4 @@ jobs:
   pre-commit:
     permissions:
       contents: read
-    uses: fizyk/actions-reuse/.github/workflows/shared-pre-commit.yml@e3d6fc46f2626b76e37dca181bc929e2c2c3d7af # v5.12.4
+    uses: fizyk/actions-reuse/.github/workflows/shared-pre-commit.yml@9874bff583ee7fb618aa621bf1da1a7d5f848058 # v5.12.5
