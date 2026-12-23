@@ -228,9 +228,9 @@ async def test_janitor_creation_strategy(
         ),
     ],
 )
+@pytest.mark.usefixtures("strategy_template")
 def test_creation_strategy_only_changes_template_children(
     strategy_server: PostgreSQLExecutor,
-    strategy_template: DatabaseJanitor,
     template_dbname: str | None,
     *,
     as_template: bool,
