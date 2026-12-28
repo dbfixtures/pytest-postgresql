@@ -1,9 +1,12 @@
 """Database Janitor tests."""
 
+import logging
 import sys
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import psycopg
 import pytest
@@ -13,6 +16,7 @@ from psycopg import AsyncCursor
 from pytest_postgresql.executors import PostgreSQLExecutor
 from pytest_postgresql.factories.noprocess import xdistify_dbname
 from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseJanitor
+from pytest_postgresql.loader import sql, sql_async
 
 TEST_SQL_FILE = Path(__file__).resolve().parent / "test_sql" / "test.sql"
 
@@ -44,11 +48,104 @@ async def test_version_is_deprecated_async(version: Any) -> None:
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_passes_hostaddr_when_configured(connect_mock: MagicMock) -> None:
+    """A configured hostaddr is forwarded to the janitor connection."""
+    janitor = DatabaseJanitor(
+        user="user",
+        host="database.invalid",
+        port="1234",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    with janitor.cursor():
+        connect_mock.assert_called_once_with(
+            dbname="postgres",
+            user="user",
+            password=None,
+            host="database.invalid",
+            port="1234",
+            hostaddr="127.0.0.1",
+        )
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_records_connected_hostaddr_when_unset(connect_mock: MagicMock) -> None:
+    """A janitor without hostaddr records the address libpq used."""
+    conn_mock = MagicMock()
+    conn_mock.info.get_parameters.return_value = {"hostaddr": "127.0.0.1"}
+    connect_mock.return_value = conn_mock
+    janitor = DatabaseJanitor(user="user", host="database.invalid", port="1234", dbname="database_name")
+    with janitor.cursor():
+        assert janitor.connected_hostaddr == "127.0.0.1"
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_records_connected_host_and_port(connect_mock: MagicMock) -> None:
+    """A successful janitor connection records the host and port libpq selected."""
+    conn_mock = MagicMock()
+    conn_mock.info.host = "127.0.0.1"
+    conn_mock.info.port = 5432
+    conn_mock.info.hostaddr = "127.0.0.1"
+    conn_mock.info.get_parameters.return_value = {"host": "127.0.0.1,127.0.0.2"}
+    connect_mock.return_value = conn_mock
+    janitor = DatabaseJanitor(user="user", host="127.0.0.1,127.0.0.2", port="5432", dbname="database_name")
+    with janitor.cursor():
+        assert janitor.connected_host == "127.0.0.1"
+        assert janitor.connected_port == 5432
+        assert janitor.connected_hostaddr == "127.0.0.1"
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
+def test_cursor_survives_unsupported_hostaddr_inspection(connect_mock: MagicMock) -> None:
+    """Optional hostaddr inspection must not abort a working janitor connection."""
+    conn_mock = MagicMock()
+    conn_mock.info.get_parameters.return_value = {"host": "/tmp"}
+    type(conn_mock.info).hostaddr = PropertyMock(side_effect=psycopg.NotSupportedError("PQhostaddr requires libpq 12"))
+    connect_mock.return_value = conn_mock
+    janitor = DatabaseJanitor(user="user", host="/tmp", port="5432", dbname="database_name")
+    with janitor.cursor() as cur:
+        assert cur is conn_mock.cursor.return_value
+    conn_mock.close.assert_called_once()
+    assert janitor.connected_hostaddr is None
+
+
+@pytest.mark.asyncio
+async def test_async_cursor_survives_unsupported_hostaddr_inspection() -> None:
+    """Async janitor connections also ignore unsupported hostaddr inspection."""
+    conn_mock = _make_async_conn_mock()
+    conn_mock.info.get_parameters.return_value = {"host": "/tmp"}
+    type(conn_mock.info).hostaddr = PropertyMock(side_effect=psycopg.NotSupportedError("PQhostaddr requires libpq 12"))
+    connect_mock = AsyncMock(return_value=conn_mock)
+    with patch("pytest_postgresql.janitor.psycopg.AsyncConnection.connect", connect_mock):
+        janitor = AsyncDatabaseJanitor(user="user", host="/tmp", port="5432", dbname="database_name")
+        async with janitor.cursor():
+            assert janitor.connected_hostaddr is None
+    conn_mock.close.assert_awaited_once()
+
+
+@patch("pytest_postgresql.janitor.psycopg.connect")
 def test_cursor_selects_postgres_database(connect_mock: MagicMock) -> None:
     """Test that the cursor requests the postgres database."""
     janitor = DatabaseJanitor(user="user", host="host", port="1234", dbname="database_name")
     with janitor.cursor():
         connect_mock.assert_called_once_with(dbname="postgres", user="user", password=None, host="host", port="1234")
+
+
+def test_cursor_uses_replaced_psycopg_module() -> None:
+    """Replacing ``janitor.psycopg`` still reaches the cursor connection call."""
+    janitor = DatabaseJanitor(user="user", host="host", port="1234", dbname="database_name")
+    conn_mock = MagicMock()
+    fake_psycopg = MagicMock()
+    fake_psycopg.connect.return_value = conn_mock
+    fake_psycopg.OperationalError = psycopg.OperationalError
+
+    with patch("pytest_postgresql.janitor.psycopg", fake_psycopg):
+        with janitor.cursor():
+            fake_psycopg.connect.assert_called_once_with(
+                dbname="postgres", user="user", password=None, host="host", port="1234"
+            )
+
+    conn_mock.close.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -218,6 +315,405 @@ async def test_janitor_populate_async(connect_mock: MagicMock, load_database: st
     await janitor.load(load_database)
     assert connect_mock.called
     assert connect_mock.call_args.kwargs == call_kwargs
+
+
+@patch("psycopg.connect")
+def test_janitor_sql_load_passes_hostaddr(connect_mock: MagicMock, tmp_path: Path) -> None:
+    """Built-in SQL loaders receive the janitor hostaddr."""
+    sql_file = tmp_path / "seed.sql"
+    sql_file.write_text("SELECT 1;", encoding="utf-8")
+    conn_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = conn_mock
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(sql_file)
+    connect_mock.assert_called_once_with(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        password=None,
+        autocommit=False,
+        hostaddr="127.0.0.1",
+    )
+
+
+@patch("psycopg.connect")
+def test_janitor_partial_sql_load_passes_hostaddr(connect_mock: MagicMock, tmp_path: Path) -> None:
+    """A partial around the built-in SQL loader still receives the janitor hostaddr."""
+    sql_file = tmp_path / "seed.sql"
+    sql_file.write_text("SELECT 1;", encoding="utf-8")
+    conn_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = conn_mock
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(sql, sql_file))
+    connect_mock.assert_called_once_with(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        password=None,
+        autocommit=False,
+        hostaddr="127.0.0.1",
+    )
+
+
+@patch("psycopg.connect")
+def test_janitor_partial_sql_load_keeps_bound_hostaddr(connect_mock: MagicMock, tmp_path: Path) -> None:
+    """A partial that already binds hostaddr keeps that address during SQL load."""
+    sql_file = tmp_path / "seed.sql"
+    sql_file.write_text("SELECT 1;", encoding="utf-8")
+    conn_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = conn_mock
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(sql, sql_file, hostaddr="10.0.0.9"))
+    connect_mock.assert_called_once_with(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        password=None,
+        autocommit=False,
+        hostaddr="10.0.0.9",
+    )
+
+
+def test_janitor_load_accepts_unhashable_callable() -> None:
+    """Custom callable loaders do not need to be hashable when hostaddr is set."""
+
+    @dataclass
+    class Loader:
+        kwargs: dict[str, object] | None = None
+
+        def __call__(self, **kwargs: object) -> None:
+            self.kwargs = dict(kwargs)
+
+    loader = Loader()
+    janitor = DatabaseJanitor(
+        host="host",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    janitor.load(loader)
+    assert loader.kwargs == {
+        "host": "host",
+        "port": "1234",
+        "user": "user",
+        "dbname": "database_name",
+        "password": None,
+        "autocommit": False,
+        "hostaddr": "",
+    }
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_load_accepts_unhashable_callable() -> None:
+    """Async custom callable loaders do not need to be hashable when hostaddr is set."""
+
+    @dataclass
+    class Loader:
+        kwargs: dict[str, object] | None = None
+
+        def __call__(self, **kwargs: object) -> None:
+            self.kwargs = dict(kwargs)
+
+    loader = Loader()
+    janitor = AsyncDatabaseJanitor(
+        host="host",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    await janitor.load(loader)
+    assert loader.kwargs == {
+        "host": "host",
+        "port": "1234",
+        "user": "user",
+        "dbname": "database_name",
+        "password": None,
+        "autocommit": False,
+        "hostaddr": "",
+    }
+
+
+def test_janitor_kwargs_loader_receives_captured_hostaddr() -> None:
+    """A custom loader that accepts **kwargs receives the janitor hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(**kwargs: object) -> None:
+        received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(loader)
+    assert received["hostaddr"] == "127.0.0.1"
+
+
+def test_janitor_strict_loader_does_not_receive_hostaddr() -> None:
+    """A custom loader with a fixed signature is not given an unexpected hostaddr keyword."""
+    received: dict[str, object] = {}
+
+    def loader(
+        host: str,
+        port: str,
+        user: str,
+        dbname: str,
+        password: str | None,
+        *,
+        autocommit: bool,
+    ) -> None:
+        received.update(
+            {
+                "host": host,
+                "port": port,
+                "user": user,
+                "dbname": dbname,
+                "password": password,
+                "autocommit": autocommit,
+            }
+        )
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(loader)
+    assert "hostaddr" not in received
+    assert received["host"] == "database.invalid"
+
+
+def test_janitor_callable_with_func_attribute_does_not_receive_hostaddr() -> None:
+    """A custom callable that stores sql_loader on .func still uses its own signature."""
+    received: dict[str, object] = {}
+
+    class Loader:
+        def __init__(self) -> None:
+            self.func = sql
+
+        def __call__(
+            self,
+            host: str,
+            port: str,
+            user: str,
+            dbname: str,
+            password: str | None,
+            *,
+            autocommit: bool,
+        ) -> None:
+            received.update(
+                {
+                    "host": host,
+                    "port": port,
+                    "user": user,
+                    "dbname": dbname,
+                    "password": password,
+                    "autocommit": autocommit,
+                }
+            )
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    janitor.load(Loader())
+    assert "hostaddr" not in received
+    assert received["host"] == "database.invalid"
+
+
+def test_janitor_partial_custom_loader_keeps_bound_hostaddr() -> None:
+    """A partial custom loader keeps an explicitly bound hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(**kwargs: object) -> None:
+        received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(loader, hostaddr="10.0.0.9"))
+    assert received["hostaddr"] == "10.0.0.9"
+
+
+def test_janitor_partial_custom_loader_keeps_positional_hostaddr() -> None:
+    """A partial that binds hostaddr positionally is not given a second hostaddr."""
+    received: dict[str, object] = {}
+    nested_received: dict[str, object] = {}
+
+    def loader(hostaddr: object, **kwargs: object) -> None:
+        received["hostaddr"] = hostaddr
+        received.update(kwargs)
+
+    def nested_loader(hostaddr: object, **kwargs: object) -> None:
+        nested_received["hostaddr"] = hostaddr
+        nested_received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(loader, "10.0.0.9"))
+    assert received["hostaddr"] == "10.0.0.9"
+    janitor.load(partial(partial(nested_loader, "10.0.0.8")))
+    assert nested_received["hostaddr"] == "10.0.0.8"
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_partial_custom_loader_keeps_positional_hostaddr() -> None:
+    """An async partial that binds hostaddr positionally keeps that address."""
+    received: dict[str, object] = {}
+
+    def loader(hostaddr: object, **kwargs: object) -> None:
+        received["hostaddr"] = hostaddr
+        received.update(kwargs)
+
+    janitor = AsyncDatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    await janitor.load(partial(loader, "10.0.0.9"))
+    assert received["hostaddr"] == "10.0.0.9"
+
+
+def test_janitor_partial_loader_still_receives_hostaddr_when_other_arg_bound() -> None:
+    """A partial that binds a different first argument still receives the janitor hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(name: object, **kwargs: object) -> None:
+        received["name"] = name
+        received.update(kwargs)
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    janitor.load(partial(loader, "seed"))
+    assert received["name"] == "seed"
+    assert received["hostaddr"] == "127.0.0.1"
+
+
+def test_loader_debug_logs_omit_bound_partial_values(caplog: pytest.LogCaptureFixture) -> None:
+    """Loader diagnostics name bound keywords without writing their values."""
+    secret = "postgresql://user:s3cret@source/db"
+
+    def loader(**kwargs: object) -> None:
+        return None
+
+    janitor = DatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    with caplog.at_level(logging.DEBUG, logger="pytest_postgresql.janitor"):
+        janitor.load(partial(loader, source_dsn=secret))
+    assert secret not in caplog.text
+    assert "source_dsn" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_kwargs_loader_receives_captured_hostaddr() -> None:
+    """An async custom loader that accepts **kwargs receives the janitor hostaddr."""
+    received: dict[str, object] = {}
+
+    def loader(**kwargs: object) -> None:
+        received.update(kwargs)
+
+    janitor = AsyncDatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="127.0.0.1",
+    )
+    await janitor.load(loader)
+    assert received["hostaddr"] == "127.0.0.1"
+
+
+@pytest.mark.asyncio
+async def test_async_janitor_callable_with_func_attribute_does_not_receive_hostaddr() -> None:
+    """An async custom callable that stores sql_async on .func still uses its own signature."""
+    received: dict[str, object] = {}
+
+    class Loader:
+        def __init__(self) -> None:
+            self.func = sql_async
+
+        def __call__(
+            self,
+            host: str,
+            port: str,
+            user: str,
+            dbname: str,
+            password: str | None,
+            *,
+            autocommit: bool,
+        ) -> None:
+            received.update(
+                {
+                    "host": host,
+                    "port": port,
+                    "user": user,
+                    "dbname": dbname,
+                    "password": password,
+                    "autocommit": autocommit,
+                }
+            )
+
+    janitor = AsyncDatabaseJanitor(
+        host="database.invalid",
+        port="1234",
+        user="user",
+        dbname="database_name",
+        hostaddr="",
+    )
+    await janitor.load(Loader())
+    assert "hostaddr" not in received
+    assert received["host"] == "database.invalid"
 
 
 @patch("pytest_postgresql.janitor.psycopg.connect")

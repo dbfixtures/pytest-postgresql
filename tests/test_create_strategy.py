@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import psycopg
 import pytest
@@ -91,10 +92,29 @@ strategy_server = postgresql_proc(
 )
 
 
+def _strategy_server_stopped(strategy_server: PostgreSQLExecutor) -> bool:
+    """Return True only when the strategy server is known to have stopped."""
+    try:
+        return strategy_server.running_state() is False
+    except OSError:
+        return False
+
+
+def _drop_strategy_template(strategy_server: PostgreSQLExecutor, template: DatabaseJanitor) -> None:
+    """Drop the quoted template when the strategy server can still accept a connection."""
+    if _strategy_server_stopped(strategy_server):
+        return
+    try:
+        template.drop()
+    except TimeoutError:
+        if not _strategy_server_stopped(strategy_server):
+            raise
+
+
 @pytest.fixture(scope="session")
 def strategy_template(strategy_server: PostgreSQLExecutor) -> Iterator[DatabaseJanitor]:
     """Seed a quoted template without applying a client-only creation strategy."""
-    with DatabaseJanitor(
+    template = DatabaseJanitor(
         user=strategy_server.user,
         host=strategy_server.host,
         port=strategy_server.port,
@@ -103,11 +123,93 @@ def strategy_template(strategy_server: PostgreSQLExecutor) -> Iterator[DatabaseJ
         as_template=True,
         strategy="FILE_COPY",
         copy_method="clone",
-    ) as template:
+    )
+    template.init()
+    try:
         with template.cursor(template.dbname) as cursor:
             cursor.execute("CREATE TABLE strategy_data (id integer PRIMARY KEY, value text)")
             cursor.execute("INSERT INTO strategy_data VALUES (1, 'template')")
         yield template
+    finally:
+        _drop_strategy_template(strategy_server, template)
+
+
+def test_drop_strategy_template_skips_when_server_stopped() -> None:
+    """A stopped strategy server must not retry the quoted template drop."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.return_value = False
+    template = MagicMock()
+
+    _drop_strategy_template(strategy_server, template)
+
+    template.drop.assert_not_called()
+
+
+def test_drop_strategy_template_drops_when_server_running() -> None:
+    """A running strategy server still drops the quoted template."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.return_value = True
+    template = MagicMock()
+
+    _drop_strategy_template(strategy_server, template)
+
+    template.drop.assert_called_once_with()
+
+
+def test_drop_strategy_template_ignores_timeout_after_server_exits() -> None:
+    """A drop timeout is ignored when the strategy server exits during teardown."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.side_effect = [True, False]
+    template = MagicMock()
+    template.drop.side_effect = TimeoutError("Failed after 61 attempts")
+
+    _drop_strategy_template(strategy_server, template)
+
+    template.drop.assert_called_once_with()
+
+
+def test_drop_strategy_template_reraises_timeout_when_server_still_running() -> None:
+    """A drop timeout still fails when the strategy server remains reachable."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.return_value = True
+    template = MagicMock()
+    template.drop.side_effect = TimeoutError("Failed after 61 attempts")
+
+    with pytest.raises(TimeoutError, match="Failed after 61 attempts"):
+        _drop_strategy_template(strategy_server, template)
+
+
+def test_drop_strategy_template_attempts_drop_when_status_check_fails() -> None:
+    """A failed status check is not treated as a confirmed stop."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.side_effect = OSError("pg_ctl")
+    template = MagicMock()
+
+    _drop_strategy_template(strategy_server, template)
+
+    template.drop.assert_called_once_with()
+
+
+def test_drop_strategy_template_attempts_drop_when_status_is_unknown() -> None:
+    """An unknown pg_ctl status is not treated as a confirmed stop."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.return_value = None
+    template = MagicMock()
+
+    _drop_strategy_template(strategy_server, template)
+
+    template.drop.assert_called_once_with()
+
+
+def test_drop_strategy_template_reraises_timeout_when_status_is_unknown() -> None:
+    """A drop timeout still fails when pg_ctl cannot confirm that PostgreSQL stopped."""
+    strategy_server = MagicMock()
+    strategy_server.running_state.return_value = None
+    template = MagicMock()
+    template.drop.side_effect = TimeoutError("Failed after 61 attempts")
+
+    with pytest.raises(TimeoutError, match="Failed after 61 attempts"):
+        _drop_strategy_template(strategy_server, template)
 
 
 def _server_statements(logfile: str, offset: int = 0) -> list[tuple[str, str]]:

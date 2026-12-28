@@ -1,26 +1,232 @@
-"""Database Janitor."""
+"""Database Janitor.
+
+psycopg is imported inside methods. Importing it here would load libpq while
+pytest loads the plugin and abort unrelated runs when libpq is missing.
+"""
+
+from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
+import logging
+import sys
 import warnings
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
+from functools import partial
 from pathlib import Path
 from types import TracebackType
-from typing import Literal, Self, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 
-import psycopg
-import psycopg.sql as sql
 from packaging.version import Version, parse
-from psycopg import AsyncCursor, Connection, Cursor
 
+from pytest_postgresql._psycopg import bind_janitor_driver_attrs
 from pytest_postgresql.loader import build_loader, sql_async
+from pytest_postgresql.loader import sql as sql_loader
 from pytest_postgresql.retry import retry, retry_async
+
+if TYPE_CHECKING:
+    import psycopg
+    import psycopg.sql as sql
+else:
+    bind_janitor_driver_attrs(sys.modules[__name__])
 
 DatabaseJanitorType = TypeVar("DatabaseJanitorType", bound="DatabaseJanitor")
 AsyncDatabaseJanitorType = TypeVar("AsyncDatabaseJanitorType", bound="AsyncDatabaseJanitor")
 DatabaseCreationStrategy = Literal["WAL_LOG", "FILE_COPY"]
 FileCopyMethod = Literal["copy", "clone"]
+logger = logging.getLogger(__name__)
+
+
+def _loader_debug_name(loader: object) -> str:
+    """Return a diagnostic name that omits bound argument values."""
+    if isinstance(loader, partial):
+        bound_keywords = sorted(loader.keywords) if loader.keywords else []
+        logger.debug(
+            "Building partial loader name for %s with %s positional and keywords %s",
+            _loader_debug_name(loader.func),
+            len(loader.args),
+            bound_keywords,
+        )
+        return f"partial({_loader_debug_name(loader.func)}, positional={len(loader.args)}, keywords={bound_keywords})"
+    name = getattr(loader, "__qualname__", None) or getattr(loader, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    return type(loader).__name__
+
+
+def _connection_info(conn: Any) -> Any:
+    """Return the connection info object, if the connection exposes one."""
+    return getattr(conn, "info", None)
+
+
+def _read_info_attr(info: Any, name: str) -> Any:
+    """Return a connection-info attribute, or None when inspection is unavailable."""
+    if info is None:
+        return None
+    try:
+        value = getattr(info, name)
+    except Exception:
+        logger.debug("Could not read connection info attribute %s", name, exc_info=True)
+        return None
+    logger.debug("Read connection info %s=%r", name, value)
+    return value
+
+
+def _connection_parameters(info: Any) -> dict[str, Any] | None:
+    """Return connection parameters when libpq exposes them."""
+    get_parameters = getattr(info, "get_parameters", None)
+    if not callable(get_parameters):
+        return None
+    try:
+        params = get_parameters()
+    except Exception:
+        logger.debug("Could not read connection parameters for endpoint capture", exc_info=True)
+        return None
+    if isinstance(params, dict):
+        return params
+    logger.debug("Connection parameters were not a mapping: %r", params)
+    return None
+
+
+def _single_libpq_value(value: object) -> str | None:
+    """Return a single libpq value, ignoring comma-separated lists."""
+    if isinstance(value, str) and "," not in value:
+        return value
+    return None
+
+
+def _hostaddr_from_connection(conn: Any) -> str | None:
+    """Return the hostaddr libpq used for an open connection, if it is known."""
+    info = _connection_info(conn)
+    inspected = _single_libpq_value(_read_info_attr(info, "hostaddr"))
+    if inspected is not None:
+        logger.debug("Captured hostaddr %r from connection info", inspected)
+        return inspected
+    params = _connection_parameters(info)
+    if params is not None:
+        captured = _single_libpq_value(params.get("hostaddr"))
+        if captured is not None:
+            logger.debug("Captured hostaddr %r from connection parameters", captured)
+            return captured
+    logger.debug("Connection did not expose a usable hostaddr")
+    return None
+
+
+def _host_from_connection(conn: Any) -> str | None:
+    """Return the host libpq used for an open connection, if it is a single value."""
+    host = _single_libpq_value(_read_info_attr(_connection_info(conn), "host"))
+    if host:
+        logger.debug("Captured host %r from connection info", host)
+        return host
+    logger.debug("Connection did not expose a usable host")
+    return None
+
+
+def _port_from_connection(conn: Any) -> int | None:
+    """Return the port libpq used for an open connection, if it is known."""
+    port = _read_info_attr(_connection_info(conn), "port")
+    if isinstance(port, int):
+        logger.debug("Captured port %s from connection info", port)
+        return port
+    if isinstance(port, str) and port.isdigit():
+        logger.debug("Captured port %s from connection info", port)
+        return int(port)
+    logger.debug("Connection did not expose a usable port")
+    return None
+
+
+def _psycopg() -> Any:
+    """Return psycopg, honouring replacements of ``janitor.psycopg``."""
+    return importlib.import_module(__name__).psycopg
+
+
+def _callable_accepts_keyword(loader: Callable[..., Any], name: str) -> bool:
+    """Return whether ``loader`` can receive ``name`` as a keyword argument."""
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        logger.debug("Could not inspect loader %s for keyword %s", _loader_debug_name(loader), name)
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            logger.debug("Loader %s accepts **kwargs, including %s", _loader_debug_name(loader), name)
+            return True
+        if parameter.name == name and parameter.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }:
+            logger.debug("Loader %s accepts keyword %s", _loader_debug_name(loader), name)
+            return True
+    logger.debug("Loader %s does not accept keyword %s", _loader_debug_name(loader), name)
+    return False
+
+
+def _unwrap_partial(
+    loader: Callable[..., Any],
+) -> tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any]]:
+    """Return the underlying callable and the arguments already bound by partials."""
+    layers: list[partial[Any]] = []
+    current: Any = loader
+    while isinstance(current, partial):
+        layers.append(current)
+        current = current.func
+    positional: list[Any] = []
+    keywords: dict[str, Any] = {}
+    for layer in reversed(layers):
+        positional.extend(layer.args)
+        if layer.keywords:
+            keywords.update(layer.keywords)
+    logger.debug(
+        "Unwrapped loader %s to %s with %s positional and keywords %s",
+        _loader_debug_name(loader),
+        _loader_debug_name(current),
+        len(positional),
+        sorted(keywords),
+    )
+    return current, tuple(positional), keywords
+
+
+def _positional_parameter_names(loader: Callable[..., Any]) -> list[str]:
+    """Return positional parameter names for ``loader``, or an empty list if unknown."""
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        logger.debug("Could not inspect loader %s for positional parameters", _loader_debug_name(loader))
+        return []
+    names: list[str] = []
+    for parameter in signature.parameters.values():
+        if parameter.kind in {
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        }:
+            names.append(parameter.name)
+            continue
+        break
+    return names
+
+
+def _hostaddr_already_bound(loader: Callable[..., Any]) -> bool:
+    """Return whether a partial loader already supplies ``hostaddr``."""
+    underlying, positional, keywords = _unwrap_partial(loader)
+    if "hostaddr" in keywords:
+        logger.debug("Loader %s already binds hostaddr as a keyword", _loader_debug_name(loader))
+        return True
+    if not positional:
+        return False
+    positional_names = _positional_parameter_names(underlying)
+    for index in range(min(len(positional), len(positional_names))):
+        if positional_names[index] == "hostaddr":
+            logger.debug("Loader %s already binds hostaddr positionally", _loader_debug_name(loader))
+            return True
+    logger.debug("Loader %s has no bound hostaddr", _loader_debug_name(loader))
+    return False
+
+
+def _psycopg_sql() -> Any:
+    """Return psycopg.sql, honouring replacements of ``janitor.sql``."""
+    return importlib.import_module(__name__).sql
 
 
 class BaseDatabaseJanitor:
@@ -29,13 +235,14 @@ class BaseDatabaseJanitor:
     user: str
     password: str | None
     host: str
+    hostaddr: str | None
     port: str | int
     dbname: str
     template_dbname: str | None
     maintenance_dbname: str
     as_template: bool
     _connection_timeout: int
-    isolation_level: "psycopg.IsolationLevel | None"
+    isolation_level: psycopg.IsolationLevel | None
     autocommit: bool
     version: Version | None
     strategy: DatabaseCreationStrategy | None
@@ -47,13 +254,14 @@ class BaseDatabaseJanitor:
         user: str,
         host: str,
         port: str | int,
+        hostaddr: str | None = None,
         version: str | float | Version | None = None,
         dbname: str,
         template_dbname: str | None = None,
         maintenance_dbname: str = "postgres",
         as_template: bool = False,
         password: str | None = None,
-        isolation_level: "psycopg.IsolationLevel | None" = None,
+        isolation_level: psycopg.IsolationLevel | None = None,
         autocommit: bool = False,
         connection_timeout: int = 60,
         strategy: DatabaseCreationStrategy | None = None,
@@ -64,6 +272,8 @@ class BaseDatabaseJanitor:
         :param user: postgresql username
         :param host: postgresql host
         :param port: postgresql port
+        :param hostaddr: optional numeric address passed to libpq instead of
+            resolving ``host``. ``None`` leaves address selection to libpq.
         :param dbname: database name
         :param template_dbname: template database name to clone from
         :param maintenance_dbname: database to connect to in order to create and
@@ -90,6 +300,10 @@ class BaseDatabaseJanitor:
         self.user = user
         self.password = password
         self.host = host
+        self.hostaddr = hostaddr
+        self.connected_hostaddr: str | None = None
+        self.connected_host: str | None = None
+        self.connected_port: int | None = None
         self.port = port
         self.dbname = dbname
         self.template_dbname = template_dbname
@@ -117,21 +331,97 @@ class BaseDatabaseJanitor:
         """Determine whether the janitor maintains template or database."""
         return self.as_template
 
+    def _connect_kwargs(self, dbname: str | None = None) -> dict[str, Any]:
+        """Return libpq connection parameters for janitor admin connections."""
+        connect_kwargs: dict[str, Any] = {
+            "dbname": dbname or self.maintenance_dbname,
+            "user": self.user,
+            "password": self.password,
+            "host": self.host,
+            "port": self.port,
+        }
+        if self.hostaddr is not None:
+            connect_kwargs["hostaddr"] = self.hostaddr
+        return connect_kwargs
+
+    def _remember_connected_endpoint(self, conn: Any) -> None:
+        """Record the host, port, and hostaddr used by a successful admin connection."""
+        try:
+            host = _host_from_connection(conn)
+            port = _port_from_connection(conn)
+            hostaddr = _hostaddr_from_connection(conn)
+        except Exception:
+            logger.debug("Could not record the connected endpoint", exc_info=True)
+            return
+        if host is not None:
+            self.connected_host = host
+            logger.debug("Recorded connected host %r", host)
+        if port is not None:
+            self.connected_port = port
+            logger.debug("Recorded connected port %s", port)
+        if hostaddr is None:
+            return
+        self.connected_hostaddr = hostaddr
+        logger.debug("Recorded connected hostaddr %r", hostaddr)
+
+    def _loader_kwargs(self, load: Callable | str | Path) -> dict[str, Any]:
+        """Return loader connection arguments shared by built-in and custom loaders."""
+        loader_kwargs: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "dbname": self.dbname,
+            "password": self.password,
+            "autocommit": self.autocommit,
+        }
+        return loader_kwargs
+
+    def _loader_kwargs_for(self, load: Callable | str | Path, loader: Callable[..., Any]) -> dict[str, Any]:
+        """Return loader arguments, adding hostaddr when the loader can accept it."""
+        loader_kwargs = self._loader_kwargs(load)
+        loader_func, _positional, _keywords = _unwrap_partial(loader)
+        hostaddr_bound = _hostaddr_already_bound(loader)
+        if self.hostaddr is None or hostaddr_bound:
+            logger.debug(
+                "Leaving loader hostaddr unchanged for %s (janitor hostaddr=%r, bound=%s)",
+                _loader_debug_name(loader),
+                self.hostaddr,
+                hostaddr_bound,
+            )
+            return loader_kwargs
+        builtin_sql = loader_func is sql_loader or loader_func is sql_async
+        if builtin_sql or _callable_accepts_keyword(loader, "hostaddr"):
+            logger.debug("Passing janitor hostaddr %r to loader %s", self.hostaddr, _loader_debug_name(loader))
+            loader_kwargs["hostaddr"] = self.hostaddr
+            return loader_kwargs
+        logger.debug(
+            "Loader %s cannot receive hostaddr; leaving address selection to the loader",
+            _loader_debug_name(loader),
+        )
+        return loader_kwargs
+
     def _build_create_database_sql(self) -> sql.Composed:
         """Build the CREATE DATABASE statement for janitor init."""
-        query = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(self.dbname))
+        sql_mod = _psycopg_sql()
+
+        query = sql_mod.SQL("CREATE DATABASE {}").format(sql_mod.Identifier(self.dbname))
         if self.template_dbname:
-            query = query + sql.SQL(" TEMPLATE {}").format(sql.Identifier(self.template_dbname))
+            query = query + sql_mod.SQL(" TEMPLATE {}").format(sql_mod.Identifier(self.template_dbname))
         if self.is_template():
-            query = query + sql.SQL(" IS_TEMPLATE = true")
+            query = query + sql_mod.SQL(" IS_TEMPLATE = true")
         elif self.template_dbname and self.strategy is not None:
-            query = query + sql.SQL(" STRATEGY {}").format(sql.Literal(self.strategy))
-        return query
+            query = query + sql_mod.SQL(" STRATEGY {}").format(sql_mod.Literal(self.strategy))
+        return cast("sql.Composed", query)
 
     def _build_file_copy_method_sql(self) -> sql.Composed | None:
         """Build a session setting for the explicit file-copy methods."""
+        sql_mod = _psycopg_sql()
+
         if self.template_dbname and not self.is_template() and self.copy_method is not None:
-            return sql.SQL("SET file_copy_method = {}").format(sql.Literal(self.copy_method))
+            return cast(
+                "sql.Composed",
+                sql_mod.SQL("SET file_copy_method = {}").format(sql_mod.Literal(self.copy_method)),
+            )
         return None
 
 
@@ -152,12 +442,14 @@ class DatabaseJanitor(BaseDatabaseJanitor):
             cur.execute(query)
 
     @staticmethod
-    def _database_exists(cur: Cursor, dbname: str) -> bool:
+    def _database_exists(cur: psycopg.Cursor, dbname: str) -> bool:
         cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
         return cur.fetchone() is not None
 
     def drop(self) -> None:
         """Drop database in postgresql."""
+        sql = _psycopg_sql()
+
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
         with self.cursor() as cur:
@@ -170,11 +462,13 @@ class DatabaseJanitor(BaseDatabaseJanitor):
             cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(self.dbname)))
 
     @staticmethod
-    def _dont_datallowconn(cur: Cursor, dbname: str) -> None:
+    def _dont_datallowconn(cur: psycopg.Cursor, dbname: str) -> None:
+        sql = _psycopg_sql()
+
         cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
     @staticmethod
-    def _terminate_connection(cur: Cursor, dbname: str) -> None:
+    def _terminate_connection(cur: psycopg.Cursor, dbname: str) -> None:
         cur.execute(
             "SELECT pg_terminate_backend(pg_stat_activity.pid) "
             "FROM pg_stat_activity "
@@ -193,42 +487,33 @@ class DatabaseJanitor(BaseDatabaseJanitor):
 
         """
         _loader = build_loader(load)
-        _loader(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            dbname=self.dbname,
-            password=self.password,
-            autocommit=self.autocommit,
-        )
+        _loader(**self._loader_kwargs_for(load, _loader))
 
     @contextmanager
-    def cursor(self, dbname: str | None = None) -> Generator[Cursor, None, None]:
+    def cursor(self, dbname: str | None = None) -> Generator[psycopg.Cursor, None, None]:
         """Return postgresql cursor.
 
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
+        psycopg_mod = _psycopg()
 
-        def connect() -> Connection:
-            return psycopg.connect(
-                dbname=dbname or self.maintenance_dbname,
-                user=self.user,
-                password=self.password,
-                host=self.host,
-                port=self.port,
-            )
+        def connect() -> psycopg.Connection:
+            return cast("psycopg.Connection", psycopg_mod.connect(**self._connect_kwargs(dbname)))
 
-        conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg.OperationalError)
-        if self.isolation_level is not None:
-            conn.isolation_level = self.isolation_level
-        # We must not run a transaction since we create a database.
-        conn.autocommit = True
-        cur = conn.cursor()
+        conn = retry(connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError)
+        cur: psycopg.Cursor | None = None
         try:
+            self._remember_connected_endpoint(conn)
+            if self.isolation_level is not None:
+                conn.isolation_level = self.isolation_level
+            # We must not run a transaction since we create a database.
+            conn.autocommit = True
+            cur = conn.cursor()
             yield cur
         finally:
-            cur.close()
+            if cur is not None:
+                cur.close()
             conn.close()
 
     def __enter__(self) -> Self:
@@ -263,12 +548,14 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
             await cur.execute(query)
 
     @staticmethod
-    async def _database_exists(cur: AsyncCursor, dbname: str) -> bool:
+    async def _database_exists(cur: psycopg.AsyncCursor, dbname: str) -> bool:
         await cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,))
         return await cur.fetchone() is not None
 
     async def drop(self) -> None:
         """Drop database in postgresql."""
+        sql = _psycopg_sql()
+
         # We cannot drop the database while there are connections to it, so we
         # terminate all connections first while not allowing new connections.
         async with self.cursor() as cur:
@@ -283,11 +570,13 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
             await cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(self.dbname)))
 
     @staticmethod
-    async def _dont_datallowconn(cur: AsyncCursor, dbname: str) -> None:
+    async def _dont_datallowconn(cur: psycopg.AsyncCursor, dbname: str) -> None:
+        sql = _psycopg_sql()
+
         await cur.execute(sql.SQL("ALTER DATABASE {} WITH allow_connections false").format(sql.Identifier(dbname)))
 
     @staticmethod
-    async def _terminate_connection(cur: AsyncCursor, dbname: str) -> None:
+    async def _terminate_connection(cur: psycopg.AsyncCursor, dbname: str) -> None:
         await cur.execute(
             "SELECT pg_terminate_backend(pg_stat_activity.pid) "
             "FROM pg_stat_activity "
@@ -306,14 +595,7 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
 
         """
         _loader = build_loader(load, sql_loader=sql_async)
-        loader_kwargs = {
-            "host": self.host,
-            "port": self.port,
-            "user": self.user,
-            "dbname": self.dbname,
-            "password": self.password,
-            "autocommit": self.autocommit,
-        }
+        loader_kwargs = self._loader_kwargs_for(load, _loader)
         loader_func = getattr(_loader, "func", _loader)
         if inspect.iscoroutinefunction(loader_func):
             result = _loader(**loader_kwargs)
@@ -325,24 +607,25 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
                 await result
 
     @asynccontextmanager
-    async def cursor(self, dbname: str | None = None) -> AsyncGenerator[AsyncCursor, None]:
+    async def cursor(self, dbname: str | None = None) -> AsyncGenerator[psycopg.AsyncCursor, None]:
         """Return postgresql async cursor.
 
         :param dbname: database to connect to. Defaults to the janitor's
             ``maintenance_dbname``.
         """
+        psycopg_mod = _psycopg()
 
         async def connect() -> psycopg.AsyncConnection:
-            return await psycopg.AsyncConnection.connect(
-                dbname=dbname or self.maintenance_dbname,
-                user=self.user,
-                password=self.password,
-                host=self.host,
-                port=self.port,
+            return cast(
+                "psycopg.AsyncConnection",
+                await psycopg_mod.AsyncConnection.connect(**self._connect_kwargs(dbname)),
             )
 
-        conn = await retry_async(connect, timeout=self._connection_timeout, possible_exception=psycopg.OperationalError)
+        conn = await retry_async(
+            connect, timeout=self._connection_timeout, possible_exception=psycopg_mod.OperationalError
+        )
         try:
+            self._remember_connected_endpoint(conn)
             if self.isolation_level is not None:
                 await conn.set_isolation_level(self.isolation_level)
             await conn.set_autocommit(value=True)
@@ -365,3 +648,16 @@ class AsyncDatabaseJanitor(BaseDatabaseJanitor):
     ) -> None:
         """Exit from Async Database Janitor context cleaning after itself."""
         await self.drop()
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve psycopg on first access so patches of ``janitor.psycopg`` keep working.
+
+    The name is not bound at import time. Binding it then would load libpq while
+    pytest loads the plugin.
+    """
+    if name == "psycopg":
+        return importlib.import_module("psycopg")
+    if name == "sql":
+        return importlib.import_module("psycopg.sql")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
