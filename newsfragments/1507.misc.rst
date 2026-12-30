@@ -1,0 +1,1 @@
+Enable the Ruff rules that detect likely bugs and fix what they reported.

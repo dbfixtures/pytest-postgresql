@@ -1,5 +1,6 @@
 """Tests for the `build_loader` function."""
 
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
@@ -47,16 +48,18 @@ def test_loader_sql() -> None:
     """Test returning partial running sql for the sql file path."""
     sql_path = Path("test_sql/eidastats.sql")
     loader_func = build_loader(sql_path)
-    assert loader_func.args == (sql_path,)  # type: ignore
-    assert loader_func.func == sql  # type: ignore
+    assert isinstance(loader_func, partial)
+    assert loader_func.args == (sql_path,)
+    assert loader_func.func == sql
 
 
 def test_loader_sql_async() -> None:
     """build_loader with sql_loader=sql_async returns partial for sql_async."""
     sql_path = Path("test_sql/eidastats.sql")
     loader_func = build_loader(sql_path, sql_loader=sql_async)
-    assert loader_func.args == (sql_path,)  # type: ignore
-    assert loader_func.func == sql_async  # type: ignore
+    assert isinstance(loader_func, partial)
+    assert loader_func.args == (sql_path,)
+    assert loader_func.func == sql_async
 
 
 @pytest.mark.asyncio

@@ -81,10 +81,9 @@ def detect_paths(load_paths: list[LocalPath | str]) -> list[Path | str]:
     """Convert path to sql files to Path instances."""
     converted_load_paths: list[Path | str] = []
     for path in load_paths:
-        if isinstance(path, LocalPath):
-            path = str(path)
-        if path.endswith(".sql"):
-            converted_load_paths.append(Path(path))
+        load_path = str(path) if isinstance(path, LocalPath) else path
+        if load_path.endswith(".sql"):
+            converted_load_paths.append(Path(load_path))
         else:
-            converted_load_paths.append(path)
+            converted_load_paths.append(load_path)
     return converted_load_paths

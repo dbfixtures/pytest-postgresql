@@ -48,7 +48,7 @@ def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], As
     """Return a sync fixture stub that raises when pytest-asyncio is missing or too old."""
 
     @pytest.fixture
-    def postgresql_async_stub(request: pytest.FixtureRequest) -> None:
+    def postgresql_async_stub() -> None:
         """Sync stub that raises ImportError when pytest-asyncio is absent or too old."""
         raise ImportError(
             "pytest-asyncio >= 1.4 is required for async fixtures. "
