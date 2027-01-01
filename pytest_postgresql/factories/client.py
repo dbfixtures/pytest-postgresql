@@ -24,7 +24,7 @@ import psycopg
 import pytest
 from psycopg import AsyncConnection, Connection
 
-from pytest_postgresql._asyncio_compat import mark_postgresql_async_fixture, supports_loop_factories
+from pytest_postgresql._asyncio_compat import supports_loop_factories
 from pytest_postgresql.config import get_config
 from pytest_postgresql.executors import NoopExecutor, PostgreSQLExecutor
 from pytest_postgresql.janitor import AsyncDatabaseJanitor, DatabaseCreationStrategy, DatabaseJanitor, FileCopyMethod
@@ -55,7 +55,6 @@ def _postgresql_async_unavailable_stub() -> Callable[[pytest.FixtureRequest], As
             "Install it with: pip install pytest-postgresql[async]"
         )
 
-    mark_postgresql_async_fixture(postgresql_async_stub)
     return cast(
         Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]],
         postgresql_async_stub,
@@ -191,7 +190,6 @@ def postgresql_async(
             finally:
                 await db_connection.close()
 
-    mark_postgresql_async_fixture(postgresql_async_factory)
     return cast(
         Callable[[pytest.FixtureRequest], AsyncIterator[AsyncConnection]],
         postgresql_async_factory,
