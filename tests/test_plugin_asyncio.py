@@ -100,8 +100,9 @@ def test_loop_factory_hook_not_registered_on_non_windows() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific loop factory hook")
 def test_pytest_asyncio_loop_factories_uses_selector_by_default_on_windows() -> None:
-    """All asyncio tests on Windows need SelectorEventLoop for psycopg compatibility."""
-    factories = _resolve_windows_loop_factories(MagicMock(), None)
+    """Windows uses a selector loop factory for asyncio tests, since ProactorEventLoop breaks psycopg."""
+    factories = _resolve_windows_loop_factories(None)
+
     assert factories is not None
     assert set(factories) == {"selector"}
     loop = factories["selector"]()
@@ -115,7 +116,7 @@ def test_pytest_asyncio_loop_factories_uses_selector_by_default_on_windows() -> 
 def test_pytest_asyncio_loop_factories_preserves_prior_user_factories() -> None:
     """Unrelated asyncio tests keep loop factories from earlier hook implementations."""
     prior: dict[str, Callable[[], asyncio.AbstractEventLoop]] = {"custom": _windows_selector_event_loop}
-    factories = _resolve_windows_loop_factories(MagicMock(), prior)
+    factories = _resolve_windows_loop_factories(prior)
     assert factories is prior
 
 

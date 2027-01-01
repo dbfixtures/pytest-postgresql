@@ -100,10 +100,9 @@ def _windows_selector_event_loop_policy_cls() -> type[asyncio.AbstractEventLoopP
 
 
 def _resolve_windows_loop_factories(
-    item: pytest.Item,
     prior_result: dict[str, Callable[[], asyncio.AbstractEventLoop]] | None,
 ) -> dict[str, Callable[[], asyncio.AbstractEventLoop]]:
-    """Choose loop factories for a test item on Windows."""
+    """Choose loop factories on Windows."""
     if prior_result is not None:
         return prior_result
     # psycopg async is incompatible with ProactorEventLoop on Windows.
@@ -126,10 +125,7 @@ def pytest_configure(config: pytest.Config) -> None:
 if _is_windows():
 
     @pytest.hookimpl(hookwrapper=True, optionalhook=True)
-    def pytest_asyncio_loop_factories(
-        config: pytest.Config,
-        item: pytest.Item,
-    ) -> Generator[None, object, None]:
+    def pytest_asyncio_loop_factories() -> Generator[None, object, None]:
         """Register a SelectorEventLoop factory for psycopg async on Windows.
 
         psycopg async is incompatible with the default ProactorEventLoop; see
@@ -143,7 +139,7 @@ if _is_windows():
         """
         outcome: Any = yield
         result = outcome.get_result()
-        outcome.force_result(_resolve_windows_loop_factories(item, result))
+        outcome.force_result(_resolve_windows_loop_factories(result))
 
 
 def pytest_addoption(parser: Parser) -> None:

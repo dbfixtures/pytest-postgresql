@@ -1,5 +1,6 @@
 """Tests for factory error paths (missing optional dependencies)."""
 
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -27,10 +28,10 @@ def test_postgresql_async_raises_on_use_without_pytest_asyncio() -> None:
     with patch("pytest_postgresql.factories.client.pytest_asyncio", None):
         fixture_func = postgresql_async("some_proc_fixture")
         # pytest 8+ wraps fixtures to prevent direct calls; unwrap first.
-        raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+        raw_func: Any = getattr(fixture_func, "__wrapped__", fixture_func)
         assert not hasattr(raw_func, "__await__"), "stub must be a sync function, not a coroutine"
         with pytest.raises(ImportError, match=r"pytest-asyncio >= 1\.4"):
-            raw_func(None)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            raw_func()
 
 
 def test_postgresql_async_raises_on_use_with_old_pytest_asyncio() -> None:
@@ -39,7 +40,7 @@ def test_postgresql_async_raises_on_use_with_old_pytest_asyncio() -> None:
     with patch("pytest_postgresql.factories.client.pytest_asyncio", old_pytest_asyncio):
         with patch.object(old_pytest_asyncio, "__version__", "1.3.0"):
             fixture_func = postgresql_async("some_proc_fixture")
-            raw_func = getattr(fixture_func, "__wrapped__", fixture_func)
+            raw_func: Any = getattr(fixture_func, "__wrapped__", fixture_func)
             assert not hasattr(raw_func, "__await__"), "stub must be a sync function, not a coroutine"
             with pytest.raises(ImportError, match=r"pytest-asyncio >= 1\.4"):
-                raw_func(None)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                raw_func()

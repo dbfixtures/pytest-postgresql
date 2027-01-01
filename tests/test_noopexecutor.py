@@ -83,4 +83,4 @@ def test_noproc_version_fails_on_missing_maintenance_dbname(postgresql_proc: Pos
         maintenance_dbname="maintenance_that_does_not_exist",
     )
     with pytest.raises(psycopg.OperationalError, match="maintenance_that_does_not_exist"):
-        postgresql_noproc.version
+        _ = postgresql_noproc.version

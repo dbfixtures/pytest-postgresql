@@ -117,7 +117,7 @@ def test_version_reports_missing_executable(tmp_path: Path) -> None:
     executor = _minimal_executor(str(tmp_path), executable=str(tmp_path / "missing" / "pg_ctl"))
 
     with pytest.raises(ExecutableMissingException) as exc_info:
-        executor.version
+        _ = executor.version
 
     message = str(exc_info.value)
     assert "Could not run" in message
@@ -186,8 +186,8 @@ def test_postgresql_client_closes_on_pre_yield_failure() -> None:
 
     conn_mock = MagicMock()
     type(conn_mock).isolation_level = property(
-        lambda self: psycopg.IsolationLevel.READ_COMMITTED,
-        lambda self, value: (_ for _ in ()).throw(RuntimeError("level failed")),
+        lambda _self: psycopg.IsolationLevel.READ_COMMITTED,
+        lambda _self, _value: (_ for _ in ()).throw(RuntimeError("level failed")),
     )
 
     proc_mock = MagicMock()
